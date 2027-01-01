@@ -29,6 +29,8 @@ Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 [Files]
 Source: "build\Release\StupidPDF.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "build\Release\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSE"; DestDir: "{app}\licenses"; DestName: "StupidPDF.txt"; Flags: ignoreversion
+Source: "NOTICE"; DestDir: "{app}\licenses"; DestName: "NOTICE.txt"; Flags: ignoreversion
 Source: "third_party\pdfium\LICENSE"; DestDir: "{app}\licenses"; DestName: "pdfium-binaries.txt"; Flags: ignoreversion
 Source: "third_party\pdfium\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 

@@ -20,6 +20,7 @@
   <img src="https://img.shields.io/badge/engine-PDFium-4285f4" alt="PDFium engine">
   <a href="https://github.com/mejmo/StupidPDF/releases/latest"><img src="https://img.shields.io/github/v/release/mejmo/StupidPDF" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/installer-5%20MB-2ea44f" alt="5 MB installer">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
 StupidPDF is a small native program built on PDFium, the engine in Chrome. It shows, searches and prints PDFs and copies
@@ -106,3 +107,7 @@ Actions builds, tests and signs it, and attaches the installer to the Release.
 - `src/ocr.cpp`: text recognition built into Windows, offline.
 - `third_party/pdfium`: [PDFium](https://github.com/bblanchon/pdfium-binaries) chromium/8244, without
   JavaScript. PDFs are untrusted input, so replace this folder with a newer release now and then.
+
+## License
+
+[Apache License 2.0](LICENSE) © DevelMagic s.r.o. PDFium and its libraries have [their own licenses](third_party/pdfium/licenses).

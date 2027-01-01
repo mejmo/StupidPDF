@@ -1,0 +1,5 @@
+StupidPDF
+Copyright 2027 DevelMagic s.r.o.
+
+This product includes PDFium and the libraries it is built with. Their licenses are in
+third_party/pdfium/LICENSE and third_party/pdfium/licenses, and in the "licenses" folder of an installation.
