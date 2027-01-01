@@ -1,0 +1,19 @@
+cmake_minimum_required(VERSION 3.20)
+project(StupidPDF CXX RC)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # no VC++ runtime to install
+set(PDFIUM ${CMAKE_SOURCE_DIR}/third_party/pdfium)
+
+add_executable(StupidPDF WIN32 src/main.cpp src/engine.cpp src/ocr.cpp src/print.cpp src/app.rc)
+target_include_directories(StupidPDF PRIVATE ${PDFIUM}/include)
+target_compile_definitions(StupidPDF PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(StupidPDF PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /permissive- /guard:cf>)
+target_link_libraries(StupidPDF PRIVATE ${PDFIUM}/lib/pdfium.dll.lib user32 gdi32 msimg32 shell32 comdlg32 winspool advapi32 windowsapp delayimp)
+# Loaded on first use, so they don't slow down startup.
+target_link_options(StupidPDF PRIVATE /MANIFEST:NO /GUARD:CF /STACK:8388608
+    /DELAYLOAD:pdfium.dll /DELAYLOAD:comdlg32.dll /DELAYLOAD:msimg32.dll /DELAYLOAD:winspool.drv)
+set_property(TARGET StupidPDF PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+add_custom_command(TARGET StupidPDF POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PDFIUM}/bin/pdfium.dll $<TARGET_FILE_DIR:StupidPDF>)

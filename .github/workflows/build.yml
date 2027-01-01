@@ -1,0 +1,137 @@
+name: Build
+
+# - Every push to main and every pull request: build, print tests, installer as a run artifact (unsigned).
+# - Push a tag like v1.2.0: the same, signed, and attached to that tag's Release.
+# - Run manually from the Actions tab to get a signed test build.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      # Azure Artifact Signing, as in sf-querynator. Without the secrets and variables builds stay unsigned.
+      SIGN: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && secrets.AZURE_CLIENT_ID != '' && vars.AZURE_SIGNING_ENDPOINT != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path installer.iss -Pattern '#define Version "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME, but installer.iss says $v" }
+
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1 -NoInstaller
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Print tests
+        shell: pwsh
+        run: |
+          pip install --quiet pymupdf pillow
+          Get-Printer | Format-Table Name, DriverName, PortName
+          Set-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows' LegacyDefaultPrinterMode 1
+          (New-Object -ComObject WScript.Network).SetDefaultPrinter('Microsoft Print to PDF')
+          python tests/print_test.py
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: print-test-output
+          path: build/printtest
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Sign the program
+        if: env.SIGN == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\build\Release
+          files-folder-filter: exe,dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+          ./build.ps1 -InstallerOnly
+
+      - name: Sign the installer
+        if: env.SIGN == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify signatures
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          foreach ($f in Get-Item build/Release/StupidPDF.exe, build/Release/pdfium.dll, dist/*.exe) {
+            $s = Get-AuthenticodeSignature $f
+            "$($f.Name): $($s.Status), $($s.SignerCertificate.Subject)"
+            if ($s.Status -ne 'Valid') { throw "$($f.Name) is not signed properly" }
+          }
+
+      - name: Note an unsigned release
+        if: env.SIGN != 'true' && startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: echo "::warning::This release is not signed. Add the Azure signing secrets and variables (see README)."
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
+          path: installer
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: installer/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

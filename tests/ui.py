@@ -1,0 +1,72 @@
+"""Drives the real app through window messages, without taking over mouse or keyboard."""
+import ctypes as C, ctypes.wintypes as W, os, re, subprocess, time
+from PIL import Image
+u = C.WinDLL('user32'); g = C.WinDLL('gdi32'); k = C.WinDLL('kernel32')
+P = C.c_void_p
+u.SetProcessDpiAwarenessContext.argtypes = [P]; u.SetProcessDpiAwarenessContext(P(-4 & (2**64 - 1)))
+def sig(f, r, *a): f.argtypes = a; f.restype = r
+sig(u.SendMessageW, C.c_ssize_t, W.HWND, C.c_uint, C.c_size_t, C.c_ssize_t)
+sig(u.PostMessageW, W.BOOL, W.HWND, C.c_uint, C.c_size_t, C.c_ssize_t)
+sig(u.GetClipboardData, P, C.c_uint); sig(u.SetClipboardData, P, C.c_uint, P)
+sig(u.GetDC, P, W.HWND); sig(u.PrintWindow, W.BOOL, W.HWND, P, C.c_uint)
+sig(u.SetWindowPos, W.BOOL, W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint)
+sig(u.GetLastActivePopup, W.HWND, W.HWND); sig(u.GetDlgItem, W.HWND, W.HWND, C.c_int)
+sig(k.GlobalLock, P, P); sig(k.GlobalUnlock, W.BOOL, P); sig(k.GlobalAlloc, P, C.c_uint, C.c_size_t)
+sig(g.CreateCompatibleDC, P, P); sig(g.CreateCompatibleBitmap, P, P, C.c_int, C.c_int); sig(g.SelectObject, P, P, P)
+sig(g.GetDIBits, C.c_int, P, P, C.c_uint, C.c_uint, P, P, C.c_uint)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXE = os.path.join(ROOT, 'build', 'Release', 'StupidPDF.exe')
+
+def wait(f, t=10):
+    e = time.time() + t
+    while time.time() < e:
+        v = f()
+        if v: return v
+        time.sleep(.02)
+    raise RuntimeError('TIMEOUT line %d' % f.__code__.co_firstlineno)
+
+def clip(new=None):
+    for _ in range(50):
+        if u.OpenClipboard(None): break
+        time.sleep(.02)
+    r = None
+    if new is None:
+        h = u.GetClipboardData(13)
+        if h: r = C.wstring_at(k.GlobalLock(h)); k.GlobalUnlock(h)
+    else:
+        u.EmptyClipboard(); b = C.create_unicode_buffer(new); h = k.GlobalAlloc(2, C.sizeof(b))
+        C.memmove(k.GlobalLock(h), b, C.sizeof(b)); k.GlobalUnlock(h); u.SetClipboardData(13, h)
+    u.CloseClipboard(); return r
+
+class App:
+    def __init__(s, f, w=1000, h=1200):
+        si = subprocess.STARTUPINFO(); si.dwFlags = 1; si.wShowWindow = 4  # show without stealing focus
+        s.p = subprocess.Popen([EXE] + ([f] if f else []), startupinfo=si)
+        s.h = wait(s.find); u.SetWindowPos(s.h, None, 40, 20, w, h, 0x14)
+    def find(s):
+        out = []
+        @C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+        def cb(h, _):
+            p = W.DWORD(); u.GetWindowThreadProcessId(h, C.byref(p))
+            b = C.create_unicode_buffer(99); u.GetClassNameW(h, b, 99)
+            if p.value == s.p.pid and b.value == 'StupidPDF': out.append(h)
+            return True
+        u.EnumWindows(cb, 0); return out and out[0]
+    def title(s): b = C.create_unicode_buffer(600); u.GetWindowTextW(W.HWND(s.h), b, 600); return b.value
+    def ready(s): return wait(lambda: re.search(r'\d+ / \d+', s.title()))
+    def cmd(s, i): u.SendMessageW(s.h, 0x111, i, 0)
+    def mouse(s, m, x, y, w=0): u.SendMessageW(s.h, m, w, (y << 16) | (x & 0xffff))
+    def drag(s, a, b): s.mouse(0x201, *a, 1); s.mouse(0x200, *b, 1); s.mouse(0x202, *b)
+    def copy(s, t=10):
+        clip('@@'); s.cmd(203)
+        def got():
+            c = clip(); return c if c != '@@' else None
+        return wait(got, t)
+    def shot(s, n):
+        r = W.RECT(); u.GetClientRect(W.HWND(s.h), C.byref(r)); w, h = r.right, r.bottom
+        d = u.GetDC(None); m = g.CreateCompatibleDC(d); b = g.CreateCompatibleBitmap(d, w, h); g.SelectObject(m, b)
+        u.PrintWindow(s.h, m, 3)
+        bi = (C.c_uint32 * 10)(40, w, (-h) & 0xffffffff, 1 | (32 << 16), 0); buf = C.create_string_buffer(w * h * 4)
+        g.GetDIBits(m, b, 0, h, buf, bi, 0)
+        Image.frombuffer('RGB', (w, h), buf, 'raw', 'BGRX', 0, 1).save(n)
+    def kill(s): s.p.kill()
