@@ -1,6 +1,6 @@
 """Measures process start -> first page fully drawn for generated PDFs of different kinds. Output: a Markdown table."""
 import os, statistics, subprocess, sys, tempfile, time
-from ui import EXE, App
+from ui import EXE, App, sandboxes
 import pymupdf
 from PIL import Image
 import ctypes as C, ctypes.wintypes as W, io, random
@@ -64,6 +64,6 @@ with tempfile.TemporaryDirectory() as tmp:
         os.remove(out)
         for _ in range(RUNS if make is not art else 3): subprocess.run([EXE, '--bench', out, f])
         ms = statistics.median(int(x) for x in open(out).read().split())
-        a = App(f, None); a.ready(); time.sleep(1.5 if make is not art else 8); mb = private_mb(a.p.pid); a.kill(); a.p.wait()
+        a = App(f, None); a.ready(); time.sleep(1.5 if make is not art else 8); mb = sum(map(private_mb, [a.p.pid, *sandboxes(a.p.pid)[0]])); a.kill(); a.p.wait()
         size = os.path.getsize(f); size = f'{size / 2**20:.1f} MB' if size > 2**20 else f'{size // 1024} KB'
         print(f'| {name} | {size} | **{ms:.0f} ms** | {mb:.0f} MB |', flush=True)

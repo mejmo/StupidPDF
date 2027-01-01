@@ -58,6 +58,10 @@
 #define ID_CLEARRECENT 234
 #define ID_NEXTPAGE 235
 #define ID_PREVPAGE 236
+#define ID_LABELS 237
+#define ID_ZOOMMENU 238
+#define ID_MENU 239
+#define ID_CLOSEFIND 240
 #define ID_RECENT 400  // + index of the file
 
 #define VERSION_TEXT "1.3.0"

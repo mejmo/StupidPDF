@@ -49,9 +49,10 @@ BEGIN
     VK_END, ID_END, VIRTKEY
 END
 
+// The first two submenus have to be the recent files and Edit: see PrepareMenu.
 IDR_MENU MENU
 BEGIN
-    POPUP "&File"
+    POPUP ""
     BEGIN
         MENUITEM "&Open…\tCtrl+O", ID_OPEN
         POPUP "Open &recent"
@@ -59,53 +60,54 @@ BEGIN
             MENUITEM "(none)", 0, GRAYED
         END
         MENUITEM "Re&load\tF5", ID_RELOAD
-        MENUITEM SEPARATOR
         MENUITEM "&Print…\tCtrl+P", ID_PRINT
         MENUITEM SEPARATOR
-        MENUITEM "E&xit\tCtrl+W", ID_CLOSE
-    END
-    POPUP "&Edit"
-    BEGIN
-        MENUITEM "&Copy\tCtrl+C", ID_COPY
-        MENUITEM "Select &all\tCtrl+A", ID_SELECTALL
-        MENUITEM "&Find…\tCtrl+F", ID_FIND
-        MENUITEM SEPARATOR
-        MENUITEM "&Recognize text on this page\tCtrl+R", ID_OCR
-        MENUITEM "Recognize text in &whole document\tCtrl+Shift+R", ID_OCRALL
-        POPUP "Recognize this page &in"
+        POPUP "&Edit"
         BEGIN
-            MENUITEM "(none)", 0, GRAYED
+            MENUITEM "&Copy\tCtrl+C", ID_COPY
+            MENUITEM "Select &all\tCtrl+A", ID_SELECTALL
+            MENUITEM "&Find…\tCtrl+F", ID_FIND
+            MENUITEM SEPARATOR
+            MENUITEM "&Recognize text on this page\tCtrl+R", ID_OCR
+            MENUITEM "Recognize text in &whole document\tCtrl+Shift+R", ID_OCRALL
+            POPUP "Recognize this page &in"
+            BEGIN
+                MENUITEM "(none)", 0, GRAYED
+            END
         END
-    END
-    POPUP "&View"
-    BEGIN
-        MENUITEM "Zoom &in\tCtrl++", ID_ZOOMIN
-        MENUITEM "Zoom &out\tCtrl+-", ID_ZOOMOUT
-        MENUITEM "Actual &size\tCtrl+0", ID_ZOOM100
-        MENUITEM "Fit &width\tCtrl+1", ID_FITWIDTH
-        MENUITEM "Fit &page\tCtrl+2", ID_FITPAGE
+        POPUP "&View"
+        BEGIN
+            MENUITEM "Zoom &in\tCtrl++", ID_ZOOMIN
+            MENUITEM "Zoom &out\tCtrl+-", ID_ZOOMOUT
+            MENUITEM "Actual &size\tCtrl+0", ID_ZOOM100
+            MENUITEM "Fit &width\tCtrl+1", ID_FITWIDTH
+            MENUITEM "Fit &page\tCtrl+2", ID_FITPAGE
+            MENUITEM SEPARATOR
+            MENUITEM "Rotate &left\tCtrl+Left", ID_ROTATELEFT
+            MENUITEM "Rotate &right\tCtrl+Right", ID_ROTATERIGHT
+            MENUITEM SEPARATOR
+            MENUITEM "&Contents\tF9", ID_OUTLINE
+            MENUITEM "&Dark mode\tCtrl+D", ID_DARK
+            MENUITEM "&Names under icons", ID_LABELS
+            MENUITEM "&Full screen\tF11", ID_FULLSCREEN
+        END
+        POPUP "&Go"
+        BEGIN
+            MENUITEM "&Back\tAlt+Left", ID_BACK
+            MENUITEM SEPARATOR
+            MENUITEM "&Previous page\tLeft", ID_PREVPAGE
+            MENUITEM "&Next page\tRight", ID_NEXTPAGE
+            MENUITEM "&First page\tHome", ID_HOME
+            MENUITEM "&Last page\tEnd", ID_END
+            MENUITEM "&Go to page…\tCtrl+G", ID_GOTO
+        END
+        POPUP "&Help"
+        BEGIN
+            MENUITEM "&Keyboard shortcuts\tF1", ID_KEYS
+            MENUITEM "&About StupidPDF", ID_ABOUT
+        END
         MENUITEM SEPARATOR
-        MENUITEM "Rotate &left\tCtrl+Left", ID_ROTATELEFT
-        MENUITEM "Rotate &right\tCtrl+Right", ID_ROTATERIGHT
-        MENUITEM SEPARATOR
-        MENUITEM "&Contents\tF9", ID_OUTLINE
-        MENUITEM "&Dark mode\tCtrl+D", ID_DARK
-        MENUITEM "&Full screen\tF11", ID_FULLSCREEN
-    END
-    POPUP "&Go"
-    BEGIN
-        MENUITEM "&Back\tAlt+Left", ID_BACK
-        MENUITEM SEPARATOR
-        MENUITEM "&Previous page\tLeft", ID_PREVPAGE
-        MENUITEM "&Next page\tRight", ID_NEXTPAGE
-        MENUITEM "&First page\tHome", ID_HOME
-        MENUITEM "&Last page\tEnd", ID_END
-        MENUITEM "&Go to page…\tCtrl+G", ID_GOTO
-    END
-    POPUP "&Help"
-    BEGIN
-        MENUITEM "&Keyboard shortcuts\tF1", ID_KEYS
-        MENUITEM "&About StupidPDF", ID_ABOUT
+        MENUITEM "E&xit\tCtrl+W", ID_CLOSE
     END
 END
 

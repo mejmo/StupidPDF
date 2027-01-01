@@ -105,10 +105,11 @@ class App:
         def got():
             c = clip(); return c if c != '@@' else None
         return wait(got, t)
-    def shot(s, n):
-        r = W.RECT(); u.GetClientRect(W.HWND(s.h), C.byref(r)); w, h = r.right, r.bottom
+    def shot(s, n, frame=False):
+        """Saves what the window shows, with its frame and toolbar if asked to."""
+        r = W.RECT(); (u.GetWindowRect if frame else u.GetClientRect)(W.HWND(s.h), C.byref(r)); w, h = r.right - r.left, r.bottom - r.top
         d = u.GetDC(None); m = g.CreateCompatibleDC(d); b = g.CreateCompatibleBitmap(d, w, h); g.SelectObject(m, b)
-        u.PrintWindow(s.h, m, 3)
+        u.PrintWindow(s.h, m, 2 if frame else 3)
         bi = (C.c_uint32 * 10)(40, w, (-h) & 0xffffffff, 1 | (32 << 16), 0); buf = C.create_string_buffer(w * h * 4)
         g.GetDIBits(m, b, 0, h, buf, bi, 0)
         Image.frombuffer('RGB', (w, h), buf, 'raw', 'BGRX', 0, 1).save(n)

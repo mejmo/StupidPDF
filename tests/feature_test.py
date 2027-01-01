@@ -145,13 +145,54 @@ def t_search():
         a.cmd(CMD['escape']); c = a.copy(); assert c == 'Chapter 9 line 4', c; return 'found on page 9, ignoring case and accents'
     finally: a.kill()
 
+def where(a, i):
+    """Middle of a toolbar button on the screen; None if it isn't shown."""
+    v = u.SendMessageW(a.h, 0x8000 + 200, i, 0)
+    if not v: return None
+    p = W.POINT(C.c_short(v & 0xffff).value, C.c_short(v >> 16 & 0xffff).value); u.ClientToScreen(W.HWND(a.h), C.byref(p)); return p
+def press(a, i):
+    p = where(a, i); assert p, f'button {i} is not there'; at = lambda q: (q.y & 0xffff) << 16 | (q.x & 0xffff)
+    hit = u.SendMessageW(a.h, 0x84, 0, at(p)); assert hit == 19, (i, hit); u.SendMessageW(a.h, 0xA1, hit, at(p))
+    u.ScreenToClient(W.HWND(a.h), C.byref(p)); u.SendMessageW(a.h, 0x202, 0, at(p))
+def popup(a):
+    """The menu of the app that is open now."""
+    out = []
+    @C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    def cb(h, _):
+        p = W.DWORD(); u.GetWindowThreadProcessId(W.HWND(h), C.byref(p))
+        if p.value == a.p.pid and cls(h) == '#32768' and u.IsWindowVisible(W.HWND(h)): out.append(h)
+        return True
+    u.EnumWindows(cb, 0); return out
+
+def t_toolbar():
+    a = start('book.pdf')
+    try:
+        every = [200, 205, 206, 207, 209, 211, 222, 225, 227, 230, 231, 235, 236, 238, 239]; d = dpi(a) / 96
+        u.SetWindowPos(W.HWND(a.h), None, 0, 0, int(960 * d), int(600 * d), 0x16); assert all(where(a, i) for i in every), 'not all fit in a new window'
+        a.cmd(CMD['home']); press(a, 235); wait(lambda: page(a) == 2); press(a, 236); wait(lambda: page(a) == 1)
+        z = zoom(a); press(a, 206); wait(lambda: zoom(a) > z); press(a, 207); wait(lambda: abs(zoom(a) - z) < 2); press(a, 209); wait(lambda: zoom(a) > z or zoom(a) > 100)
+        press(a, 227); wait(lambda: tree(a) and u.IsWindowVisible(W.HWND(tree(a)))); press(a, 227); wait(lambda: not u.IsWindowVisible(W.HWND(tree(a))))
+        box = lambda: any(cls(c) == 'Edit' and u.IsWindowVisible(W.HWND(c)) for c in children(a.h))
+        press(a, 222); wait(box); press(a, 222); wait(lambda: not box())
+        p = where(a, 235); q = where(a, 225); u.SendMessageW(a.h, 0xA1, 19, p.y << 16 | p.x); u.ScreenToClient(W.HWND(a.h), C.byref(q))  # let go somewhere else
+        now = page(a); u.SendMessageW(a.h, 0x202, 0, (q.y & 0xffff) << 16 | (q.x & 0xffff)); time.sleep(.2); assert page(a) == now and not popup(a)
+        for i in (239, 238):  # the two that open a menu
+            p = where(a, i); u.PostMessageW(a.h, 0xA1, 19, p.y << 16 | p.x); wait(lambda: popup(a)); u.PostMessageW(a.h, 0x1F, 0, 0); wait(lambda: not popup(a))
+        look = lambda: image(a, 'toolbar').resize((1, 1)).getpixel((0, 0)); light = look()
+        u.PostMessageW(a.h, 0x112, 0xF100, ord('v')); wait(lambda: len(popup(a)) == 2); u.PostMessageW(a.h, 0x102, ord('d'), 0); wait(lambda: look() < light - 60)  # Alt+V, D: dark mode
+        r = W.RECT(); u.GetClientRect(W.HWND(a.h), C.byref(r)); a.cmd(237); r2 = W.RECT(); u.GetClientRect(W.HWND(a.h), C.byref(r2)); assert r2.bottom > r.bottom; press(a, 235); wait(lambda: page(a) == 2)
+        u.SetWindowPos(W.HWND(a.h), None, 0, 0, int(300 * d), int(400 * d), 0x16); time.sleep(.2); assert where(a, 239) and where(a, 222) and not where(a, 230); a.shot(path('toolbar_narrow.png'), True)
+        return 'buttons, both menus, Alt, names off, narrow window'
+    finally: a.kill()
+
 def t_fullscreen():
     a = start('book.pdf')
     try:
-        u.GetMenu.restype = W.HMENU; has = lambda: bool(u.GetMenu(W.HWND(a.h))); r1, r2 = W.RECT(), W.RECT()
+        has = lambda: bool(where(a, 239)); r1, r2 = W.RECT(), W.RECT()
         assert has(); u.GetWindowRect(W.HWND(a.h), C.byref(r1)); a.cmd(212); time.sleep(.3); assert not has()
+        c, f = W.RECT(), W.RECT(); u.GetClientRect(W.HWND(a.h), C.byref(c)); u.GetWindowRect(W.HWND(a.h), C.byref(f)); assert c.bottom == f.bottom - f.top
         a.cmd(CMD['escape']); time.sleep(.3); assert has(); u.GetWindowRect(W.HWND(a.h), C.byref(r2)); assert r1.right == r2.right and r1.bottom == r2.bottom
-        return 'menu hidden and restored'
+        return 'toolbar hidden and restored'
     finally: a.kill()
 
 def t_empty():

@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # no VC++ runtime to install
 set(PDFIUM ${CMAKE_SOURCE_DIR}/third_party/pdfium)
 
-add_executable(StupidPDF WIN32 src/main.cpp src/engine.cpp src/links.cpp src/ocr.cpp src/pdf.cpp src/print.cpp src/protocol.cpp src/sandbox.cpp src/settings.cpp src/theme.cpp src/app.rc)
+add_executable(StupidPDF WIN32 src/main.cpp src/engine.cpp src/links.cpp src/ocr.cpp src/pdf.cpp src/print.cpp src/protocol.cpp src/sandbox.cpp src/settings.cpp src/theme.cpp src/toolbar.cpp src/app.rc)
 target_include_directories(StupidPDF PRIVATE ${PDFIUM}/include)
 target_compile_definitions(StupidPDF PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(StupidPDF PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /permissive- /guard:cf>)

@@ -16,6 +16,7 @@
 #include "sandbox.h"
 #include "settings.h"
 #include "theme.h"
+#include "toolbar.h"
 
 using std::max;
 using std::min;
@@ -24,7 +25,7 @@ static const wchar_t kApp[] = L"StupidPDF";
 static const COLORREF kBackground = RGB(82, 86, 89), kDarkBackground = RGB(46, 47, 50);
 static const double kMaxWhole = 16e6;  // pages with more pixels than this are kept blurry + a sharp visible part
 static const double kMinZoom = 0.1, kMaxZoom = 32;
-enum { TIMER_HINT = 1, TIMER_DRAG, TIMER_REMEMBER, TIMER_MENU, TIMER_TREE };
+enum { TIMER_HINT = 1, TIMER_DRAG, TIMER_REMEMBER, TIMER_BAR, TIMER_TREE };
 
 enum class Fit { Auto, Width, Page, None };
 
@@ -32,7 +33,8 @@ static HINSTANCE g_inst;
 static HWND g_wnd;
 static HMENU g_menu;
 static bool g_dark;
-static int g_menuSpace;  // > 0: this many pixels are kept free for the menu bar, which is still to come
+static bool g_labels = true;    // names under the icons of the toolbar
+static bool g_barWaits = true;  // the toolbar is still empty
 static Engine g_eng;
 static std::wstring g_path, g_message, g_hint;
 static std::wstring g_bench;  // --bench: write timings to this file and quit
@@ -291,29 +293,32 @@ static void SetFit(Fit f) {
     else Layout(a);
 }
 
-// ---- menu bar ----
+// ---- toolbar ----
 
-// Setting up a menu takes Windows longer than we need for a page of text. So at startup only its space is
-// kept free, and the menu follows when the first page is on screen.
-static void AttachMenu() {
-    if (!g_menuSpace) return;
-    g_menuSpace = 0;
-    KillTimer(g_wnd, TIMER_MENU);
-    g_menu = LoadMenuW(g_inst, MAKEINTRESOURCEW(IDR_MENU));
-    SetMenu(g_wnd, g_menu);
+static void UpdateBar() {
+    BarState s;
+    s.pages = PageCount();
+    s.dark = g_dark;
+    if (s.pages) {
+        int page = CurrentPage();
+        auto layer = g_eng.Text(page);
+        s.page = page + 1;
+        s.zoom = int(lround(g_zoom * 100));
+        s.contents = g_outlineOpen;
+        s.fitWidth = g_fit == Fit::Width;
+        s.search = g_searchOpen;
+        s.noText = layer && !layer->HasText();
+    }
+    BarUpdate(g_wnd, s);
 }
 
-static void PaintMenuSpace() {
-    RECT w;
-    POINT c{0, 0};
-    GetWindowRect(g_wnd, &w);
-    ClientToScreen(g_wnd, &c);
-    int y = c.y - w.top, x = c.x - w.left;
-    RECT r{x, y - g_menuSpace, w.right - w.left - x, y};
-    HDC dc = GetWindowDC(g_wnd);
-    SetDCBrushColor(dc, g_dark ? RGB(32, 33, 36) : GetSysColor(COLOR_MENUBAR));
-    FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH)));
-    ReleaseDC(g_wnd, dc);
+// Its icons need fonts, which take time to load. So at startup the bar is empty until the first page is on screen.
+static void FillBar() {
+    KillTimer(g_wnd, TIMER_BAR);
+    if (!g_barWaits) return;
+    g_barWaits = false;
+    BarStart();
+    UpdateBar();
 }
 
 // ---- hint shown at the bottom of the window ----
@@ -612,7 +617,7 @@ static void OpenUrl(const std::wstring& url) {
 }
 
 static bool LinkAt(int x, int y, Link& out) {
-    if (!PageCount() || x < 0 || x >= g_cw) return false;
+    if (!PageCount() || x < 0 || x >= g_cw || y < 0 || y >= g_ch) return false;
     int p = PageAt(g_sy + y);
     auto links = g_eng.Links(p);
     if (!links) return false;
@@ -1069,7 +1074,8 @@ static void Paint() {
         GdiFlush();
         FinishBench();
     }
-    if (sharp && g_menuSpace) SetTimer(g_wnd, TIMER_MENU, 0, nullptr);
+    if (!g_barWaits) UpdateBar();
+    else if (sharp) SetTimer(g_wnd, TIMER_BAR, 0, nullptr);
 }
 
 // ---- opening files and dialogs ----
@@ -1160,7 +1166,7 @@ static void OnOpened(OpenResult r) {
     std::wstring name = FileName(g_path);
     g_sizes.clear();
     if (r != OPEN_OK) {
-        AttachMenu();
+        FillBar();
         CloseOutline();
     }
     switch (r) {
@@ -1222,17 +1228,17 @@ static void ToggleFullScreen(bool off = false) {
         MONITORINFO mi{sizeof mi};
         GetWindowPlacement(g_wnd, &old);
         GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTONEAREST), &mi);
-        SetMenu(g_wnd, nullptr);
         SetWindowLongW(g_wnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
         RECT r = mi.rcMonitor;
         SetWindowPos(g_wnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     } else {
         SetWindowLongW(g_wnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
-        SetMenu(g_wnd, g_menu);
         SetWindowPlacement(g_wnd, &old);
         SetWindowPos(g_wnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
 }
+
+static void DropDown(int button);
 
 static void Command(int id) {
     int page = CurrentPage(), line = Px(48);
@@ -1249,13 +1255,20 @@ static void Command(int id) {
             InvalidateRect(g_wnd, nullptr, FALSE);
             return;
         case ID_DARK: SetDark(!g_dark); return;
+        case ID_LABELS:
+            g_labels = !g_labels;
+            SetSetting(L"ToolbarLabels", g_labels);
+            BarLabels(g_labels);
+            SetWindowPos(g_wnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            return;
+        case ID_MENU: DropDown(id); return;
         case ID_KEYS:
             MessageBoxW(g_wnd,
                         L"Ctrl+O\tOpen\nCtrl+P\tPrint\nF5\tReload the file\nCtrl+W\tClose\n\n"
                         L"Ctrl+F\tFind, then Enter or Shift+Enter\nCtrl+C\tCopy the selected text\nCtrl+A\tSelect all\n"
                         L"Ctrl+R\tRecognize text on this page\nCtrl+Shift+R\tRecognize text in the whole document\n\n"
                         L"Left, Right\tPrevious, next page\nCtrl+G\tGo to page\nAlt+Left\tBack to before a jump\nF9\tTable of contents\n\n"
-                        L"Ctrl+wheel\tZoom\nCtrl+0, 1, 2\tActual size, fit width, fit page\nCtrl+Left, Right\tRotate\nCtrl+D\tDark mode\nF11\tFull screen",
+                        L"Alt\tMenu\nCtrl+wheel\tZoom\nCtrl+0, 1, 2\tActual size, fit width, fit page\nCtrl+Left, Right\tRotate\nCtrl+D\tDark mode\nF11\tFull screen",
                         L"Keyboard shortcuts", MB_OK);
             return;
         case ID_ABOUT:
@@ -1301,6 +1314,8 @@ static void Command(int id) {
     switch (id) {
         case ID_COPY: CopySelection(); break;
         case ID_FIND: OpenSearch(); break;
+        case ID_CLOSEFIND: CloseSearch(); break;
+        case ID_ZOOMMENU: DropDown(id); break;
         case ID_PRINT: StartPrinting(); break;
         case ID_FINDNEXT:
         case ID_FINDPREV:
@@ -1369,15 +1384,17 @@ static void FillLanguages(HMENU m) {
 
 // Brings a menu up to date just before it opens.
 static void PrepareMenu(HMENU m) {
-    HMENU file = GetSubMenu(g_menu, 0), edit = GetSubMenu(g_menu, 1);
-    auto submenu = [](HMENU parent) {
+    auto submenu = [](HMENU parent) {  // the first one
         for (int i = 0, n = GetMenuItemCount(parent); i < n; i++)
             if (HMENU s = GetSubMenu(parent, i)) return s;
         return HMENU(nullptr);
     };
+    HMENU recent = submenu(g_menu), edit = nullptr;
+    for (int i = 0, n = GetMenuItemCount(g_menu); i < n && !edit; i++)
+        if (HMENU s = GetSubMenu(g_menu, i); s != recent) edit = s;
     if (m == submenu(edit)) {
         FillLanguages(m);
-    } else if (m == submenu(file)) {
+    } else if (m == recent) {
         g_recents = LoadRecents();
         while (DeleteMenu(m, 0, MF_BYPOSITION)) {}
         for (int i = 0; i < min(10, int(g_recents.size())); i++) {
@@ -1401,6 +1418,7 @@ static void PrepareMenu(HMENU m) {
             case ID_OPEN: case ID_CLOSE: case ID_FULLSCREEN: case ID_KEYS: case ID_ABOUT: on = true; break;
             case ID_RELOAD: on = !g_path.empty(); break;
             case ID_DARK: on = true; check = g_dark; break;
+            case ID_LABELS: on = true; check = g_labels; break;
             case ID_COPY: on = HasSelection(); break;
             case ID_BACK: on = doc && !g_history.empty(); break;
             case ID_OUTLINE: check = g_outlineOpen; break;
@@ -1412,6 +1430,38 @@ static void PrepareMenu(HMENU m) {
         EnableMenuItem(m, i, MF_BYPOSITION | (on ? MF_ENABLED : MF_GRAYED));
         CheckMenuItem(m, i, MF_BYPOSITION | (check ? MF_CHECKED : MF_UNCHECKED));
     }
+}
+
+// Opens the menu that belongs to a button of the toolbar.
+static void DropDown(int button) {
+    HMENU m;
+    if (button == ID_MENU) {
+        if (!g_menu) g_menu = GetSubMenu(LoadMenuW(g_inst, MAKEINTRESOURCEW(IDR_MENU)), 0);
+        m = g_menu;
+    } else {
+        m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, ID_FITWIDTH, L"Fit &width\tCtrl+1");
+        AppendMenuW(m, MF_STRING, ID_FITPAGE, L"Fit &page\tCtrl+2");
+        AppendMenuW(m, MF_STRING, ID_ZOOM100, L"Actual &size\tCtrl+0");
+    }
+    TPMPARAMS t{sizeof t};
+    RECT& r = t.rcExclude;
+    if (!BarButton(g_wnd, button, r)) {  // full screen
+        GetClientRect(g_wnd, &r);
+        MapWindowPoints(g_wnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
+        r.bottom = r.top;
+    }
+    BarHold(g_wnd, button);
+    bool right = button == ID_MENU;
+    int id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_VERTICAL | (right ? TPM_RIGHTALIGN : 0), right ? r.right : r.left, r.bottom, g_wnd, &t);
+    BarHold(g_wnd, 0);
+    if (!right) DestroyMenu(m);
+    // A click on the button closes its menu, and would open it again.
+    POINT p;
+    MSG click;
+    GetCursorPos(&p);
+    if (!id && PtInRect(&r, p)) PeekMessageW(&click, g_wnd, WM_NCLBUTTONDOWN, WM_NCLBUTTONDOWN, PM_REMOVE);
+    if (id) Command(id);
 }
 
 static void ContextMenu(int x, int y) {
@@ -1485,23 +1535,19 @@ static void DragSelect(int x, int y) {
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    if (g_dark && DarkMenuBar(h, msg, wp, lp)) return 0;
+    if (LRESULT r; BarMessage(h, msg, wp, lp, r)) return r;
     int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
     if (msg >= WM_MOUSEFIRST && msg <= WM_MBUTTONDBLCLK) mx -= g_ox;  // from here on in the document area
     switch (msg) {
-        case WM_NCPAINT:
-        case WM_NCACTIVATE: {
-            LRESULT r = DefWindowProcW(h, msg, wp, lp);
-            if (g_menuSpace) PaintMenuSpace();
-            else if (g_dark) DarkMenuLine(h);
-            return r;
-        }
-        case WM_NCCALCSIZE: {
-            LRESULT r = DefWindowProcW(h, msg, wp, lp);
-            // The first rectangle is the client area in both forms of this message.
-            if (g_menuSpace && !IsIconic(h)) reinterpret_cast<RECT*>(lp)->top += g_menuSpace;
-            return r;
-        }
+        case WM_SYSCOMMAND:
+            // Alt or F10 opens the menu, and Alt with a letter what used to be in the menu bar under it.
+            if ((wp & 0xFFF0) == SC_KEYMENU && (!lp || (lp < 128 && strchr("fevghFEVGH", int(lp))))) {
+                if (!lp || lp == 'f' || lp == 'F') PostMessageW(h, WM_KEYDOWN, VK_DOWN, 0);
+                else PostMessageW(h, WM_CHAR, lp, 0);
+                DropDown(ID_MENU);
+                return 0;
+            }
+            break;
         case WM_INITMENUPOPUP:
             if (!HIWORD(lp)) PrepareMenu(HMENU(wp));
             return 0;
@@ -1533,7 +1579,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_tree) SendMessageW(g_tree, WM_SETFONT, WPARAM(UiFont()), TRUE);
             auto* r = reinterpret_cast<RECT*>(lp);
             Layout(a);
-            SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             PlaceSearchBar();
             return 0;
         }
@@ -1674,8 +1720,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(h, TIMER_HINT);
                 g_hint.clear();
                 InvalidateRect(h, nullptr, FALSE);
-            } else if (wp == TIMER_MENU) {
-                AttachMenu();
+            } else if (wp == TIMER_BAR) {
+                FillBar();
             } else if (wp == TIMER_TREE) {
                 FillTree();
             } else if (wp == TIMER_REMEMBER) {
@@ -1829,9 +1875,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                             CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, inst, nullptr);
     if (!g_wnd) return 1;
     g_dpi = GetDpiForWindow(g_wnd);
-    g_menuSpace = GetSystemMetricsForDpi(SM_CYMENU, g_dpi);
+    BarLabels(g_labels = GetSetting(L"ToolbarLabels", 1) != 0);
     g_dark = GetSetting(L"Dark", 0) != 0;
     if (g_dark) ApplyTheme(g_wnd, true);
+    UpdateBar();
 
     // The document loads while Windows is still busy showing the window.
     g_eng.Start(g_wnd);
@@ -1840,9 +1887,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_message = L"Drop a PDF here, or press Ctrl+O to open one.";
         g_recents = LoadRecents();
         EnableScrollBar(g_wnd, SB_VERT, ESB_DISABLE_BOTH);
-        AttachMenu();
+        FillBar();
     }
-    if (g_menuSpace) SetTimer(g_wnd, TIMER_MENU, 400, nullptr);  // in case the first page is a slow one
+    if (g_barWaits) SetTimer(g_wnd, TIMER_BAR, 400, nullptr);  // in case the first page is a slow one
     ShowFirst(show);
 
     HACCEL accel = LoadAcceleratorsW(inst, MAKEINTRESOURCEW(IDR_ACCEL));
