@@ -8,7 +8,7 @@
 <h2 align="center">⚡ Opens a PDF in about 60 milliseconds</h2>
 
 <p align="center">
-  A PDF viewer for Windows. No accounts, no editing, no nonsense.<br>
+  A PDF viewer for Windows in pure C++, built with security in mind. No accounts, no editing, no nonsense.<br>
   <a href="https://github.com/mejmo/StupidPDF/releases/latest"><b>Download</b></a> ·
   <a href="https://mejmo.github.io/StupidPDF/">Website</a>
 </p>
@@ -17,6 +17,7 @@
   <a href="https://github.com/mejmo/StupidPDF/actions/workflows/build.yml"><img src="https://github.com/mejmo/StupidPDF/actions/workflows/build.yml/badge.svg?branch=main" alt="Build"></a>
   <a href="https://github.com/mejmo/StupidPDF/releases/latest"><img src="https://img.shields.io/github/v/release/mejmo/StupidPDF" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/pure-C%2B%2B20-00599c" alt="Pure C++20">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
@@ -33,7 +34,8 @@
 - **Gets around**: table of contents, links, Back, recent files, and every file opens where you left it
 - **Prints** page ranges, several pages per sheet, in color or grayscale, on any paper
 - **Dark mode** that leaves photos alone
-- **Safe**: PDFs are read in a [sandbox](DEVELOPMENT.md#security) without access to your files or the network
+- **Pure C++**: plain Win32, no Electron, no .NET, no runtime to install
+- **Safe**: PDFs are read in a [sandbox](DEVELOPMENT.md#security) without access to your files, your screen or the network
 
 ## Performance
 
@@ -89,9 +91,20 @@ Nothing about you or your files is sent, and nothing is downloaded by itself. Tu
 
 </details>
 
+## Security
+
+A PDF can come from anyone, so StupidPDF trusts none:
+
+- Everything that reads a PDF runs in a locked-up process of its own. If that can't be set up, nothing is opened
+- JavaScript in PDFs never runs, and links show their real address before you click
+- Every change is tested with thousands of damaged files, and with attempts to get out of the sandbox
+- Releases are signed, and never published unsigned
+
+[What the sandbox protects, and what it doesn't](DEVELOPMENT.md#security) · [Report a vulnerability](SECURITY.md)
+
 ## Development
 
-C++20, plain Win32 and [PDFium](https://pdfium.googlesource.com/pdfium/), the engine in Chrome. [DEVELOPMENT.md](DEVELOPMENT.md) explains how to build it, how
+Pure C++20 on plain Win32, and [PDFium](https://pdfium.googlesource.com/pdfium/), the engine in Chrome. [DEVELOPMENT.md](DEVELOPMENT.md) explains how to build it, how
 it works and what the sandbox protects.
 
 ## License

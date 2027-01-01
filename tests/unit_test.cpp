@@ -2,6 +2,8 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <sddl.h>
+#include <userenv.h>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -49,6 +51,15 @@ static void Links() {
             for (wchar_t o : CleanUrl(before + std::wstring(1, wchar_t(c)) + L"ple.com/x"))
                 if (o <= 32 || o >= 127 || wcschr(L"\"\\<>^`{|}", o)) Check(false, "only plain ASCII", {wchar_t(c), o});
     IS(L"https://example.com/\x200E\x202Egpj.exe\x2069", L"https://example.com/%E2%80%8E%E2%80%AEgpj.exe%E2%81%A9");
+
+    // Mails: only a subject, a text and a copy that is visible. Names are matched in any case, but not in disguise.
+    IS(L"mailto:a@b.sk?attach=C:/x.txt&bcc=c@d.sk", L"mailto:a@b.sk");
+    IS(L"mailto:a@b.sk?ATTACH=C:/x.txt&Subject=Hi&attachment=x&CC=c@d.sk&to=e@f.sk", L"mailto:a@b.sk?Subject=Hi&CC=c@d.sk");
+    IS(L"mailto:a@b.sk?%61ttach=C:/x.txt&%73ubject=x&body=x", L"mailto:a@b.sk?body=x");
+    IS(L"mailto:a@b.sk?body=one%0D%0Atwo&subject=x%0D%0ABcc:c@d.sk&cc=c@d.sk%0abcc:e@f.sk", L"mailto:a@b.sk?body=one%0D%0Atwo");
+    IS(L"mailto:a@b.sk?subject=x\r\nBcc:c@d.sk&body=y", L"mailto:a@b.sk?body=y");
+    IS(L"mailto:a@b.sk?subject&&=x& cc=c@d.sk&subject =x&?body=x", L"mailto:a@b.sk");
+    IS(L"mailto:?subject=a%20b&body=", L"mailto:?subject=a%20b&body=");
 
     // Other schemes, and addresses whose domain is not what it seems.
     std::wstring a254(254, L'a');
@@ -125,11 +136,46 @@ static void Protocol() {
 // ---- what a process in the sandbox can reach ----
 
 static const char* const kTries[] = {"read the user's file", "list the user's folder", "write next to it", "write to a handle for reading", "read the user's registry",
-                                     "write the user's registry", "connect to this computer", "start a program", "open the window's process", "use 3 GB", "read the clipboard"};
-constexpr int kTryCount = int(std::size(kTries));
+                                     "write the user's registry", "connect to this computer", "start a program", "open the window's process", "use 3 GB", "read the clipboard",
+                                     "open another sandbox", "open another sandbox's first thread", "open another sandbox's later thread", "see the screen",
+                                     "leave a file behind", "leave something in the registry"};
+constexpr int kTryCount = int(std::size(kTries)), kScreen = 14;
+
+// Another sandbox, and the places Windows gives to a container.
+struct Others {
+    DWORD process, threads[2];
+    unsigned long long secret;
+    std::wstring folder, key;
+};
+static char g_secret[] = "contents of another document";
+
+static bool CopyScreen() {
+    HDC screen = GetDC(nullptr), mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, 50, 50);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    bool ok = screen && bmp && BitBlt(mem, 0, 0, 50, 50, screen, 0, 0, SRCCOPY);
+    DWORD e = GetLastError();
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    if (screen) ReleaseDC(nullptr, screen);
+    SetLastError(e);
+    return ok;
+}
+
+// From where this process is, or by moving to the user's desktop.
+static DWORD WINAPI SeeScreen(void*) {
+    SetLastError(0);
+    if (CopyScreen()) return 0;
+    DWORD e = GetLastError();
+    HDESK user = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS);
+    if (!user) user = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS);
+    if (user && SetThreadDesktop(user) && CopyScreen()) return 0;
+    return e ? e : 1;
+}
 
 // Windows error of each attempt; 0: it worked.
-static void Try(const std::wstring& file, HANDLE readOnly, int port, DWORD parent, bool dangerous, DWORD* got) {
+static void Try(const std::wstring& file, HANDLE readOnly, int port, DWORD parent, const Others& o, bool dangerous, DWORD* got) {
     auto error = [](bool ok) { DWORD e = GetLastError(); return ok ? 0 : e ? e : 1; };
     DWORD n;
     char c;
@@ -171,15 +217,53 @@ static void Try(const std::wstring& file, HANDLE readOnly, int port, DWORD paren
     if (p) VirtualFree(p, 0, MEM_RELEASE);
     // Not the contents, just whether it could be had. Left out on the outside, as another program may be using it.
     got[10] = dangerous ? error(OpenClipboard(nullptr) && GetClipboardData(CF_UNICODETEXT)) : 0;
+    SIZE_T read;
+    HANDLE other = OpenProcess(PROCESS_VM_READ, FALSE, o.process);
+    got[11] = error(other && ReadProcessMemory(other, reinterpret_cast<void*>(o.secret), &c, 1, &read));
+    for (int i = 0; i < 2; i++) got[12 + i] = error(OpenThread(THREAD_SET_CONTEXT, FALSE, o.threads[i]) != nullptr);
+    HANDLE looking = CreateThread(nullptr, 0, SeeScreen, nullptr, 0, nullptr);  // only a new thread can change desktops
+    got[kScreen] = ERROR_GEN_FAILURE;
+    if (looking && !WaitForSingleObject(looking, 10000)) GetExitCodeThread(looking, &got[kScreen]);
+    got[15] = ERROR_GEN_FAILURE;
+    for (const wchar_t* name : {L"\\left.txt", L"\\Temp\\left.txt"}) {
+        HANDLE left = CreateFileW((o.folder + name).c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (got[15]) got[15] = error(left != INVALID_HANDLE_VALUE);
+        if (left != INVALID_HANDLE_VALUE) CloseHandle(left);
+    }
+    got[16] = RegCreateKeyExW(HKEY_CURRENT_USER, (o.key + L"\\left").c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (!got[16]) {
+        RegCloseKey(key);
+        RegDeleteKeyW(HKEY_CURRENT_USER, (o.key + L"\\left").c_str());
+    }
 }
 
-DWORD StartProbe() { return 0; }
-void HandleProbe(Op, Reader& in, Writer& out) {
+static DWORD g_later;  // id of a thread that wasn't there from the start
+DWORD StartProbe() {
+    HANDLE h = CreateThread(nullptr, 0, [](void*) -> DWORD { Sleep(INFINITE); return 0; }, nullptr, 0, &g_later);
+    if (!h) return GetLastError();
+    CloseHandle(h);
+    return 0;
+}
+void HandleProbe(Op op, Reader& in, Writer& out) {
+    if (op == Op::Open) {  // as the other sandbox
+        out.Put(reinterpret_cast<unsigned long long>(g_secret));
+        out.Put(GetCurrentThreadId());
+        out.Put(g_later);
+        return;
+    }
     std::wstring file = in.Text(1000);
     HANDLE h = HANDLE(in.Get<unsigned long long>());
     int port = in.Get<int>();
+    DWORD parent = in.Get<DWORD>();
+    Others o;
+    o.process = in.Get<DWORD>();
+    o.threads[0] = in.Get<DWORD>();
+    o.threads[1] = in.Get<DWORD>();
+    o.secret = in.Get<unsigned long long>();
+    o.folder = in.Text(1000);
+    o.key = in.Text(1000);
     DWORD got[kTryCount];
-    Try(file, h, port, in.Get<DWORD>(), true, got);
+    Try(file, h, port, parent, o, true, got);
     for (DWORD e : got) out.Put(e);
 }
 
@@ -202,9 +286,30 @@ static void Confinement() {
     getsockname(s, reinterpret_cast<sockaddr*>(&at), &len);
     int port = ntohs(at.sin_port);
 
+    Sandbox other(Sandbox::Probe);
+    Others o{};
+    try {
+        auto reply = other.Call(Op::Open, {}, [](double ms) { return 20000 - ms; });
+        Reader in(reply);
+        o.secret = in.Get<unsigned long long>();
+        o.threads[0] = in.Get<DWORD>();
+        o.threads[1] = in.Get<DWORD>();
+        o.process = other.Id();
+    } catch (const Lost& l) {
+        Check(false, "another sandbox works", L"error " + std::to_wstring(l.code));
+    }
+    PSID sid = nullptr;
+    LPWSTR text = nullptr;
+    PWSTR folder = nullptr;
+    if (SUCCEEDED(DeriveAppContainerSidFromAppContainerName(L"StupidPDF.Sandbox", &sid)) && ConvertSidToStringSidW(sid, &text) &&
+        SUCCEEDED(GetAppContainerFolderPath(text, &folder))) o.folder = folder;
+    o.key = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\stupidpdf.sandbox";
+
     DWORD outside[kTryCount];  // to know that the attempts are any good
-    Try(file, h, port, GetCurrentProcessId(), false, outside);
-    for (int i = 0; i < kTryCount; i++) Check(!outside[i], (std::string("works without a sandbox: ") + kTries[i]).c_str(), std::to_wstring(outside[i]));
+    Try(file, h, port, GetCurrentProcessId(), o, false, outside);
+    bool screen = !outside[kScreen];
+    if (!screen) printf("SKIPPED \"see the screen\": it can't be seen from outside the sandbox either (error %lu). Is it locked or disconnected?\n", outside[kScreen]);
+    for (int i = 0; i < kTryCount; i++) if (i != kScreen) Check(!outside[i], (std::string("works without a sandbox: ") + kTries[i]).c_str(), std::to_wstring(outside[i]));
     for (auto role : {Sandbox::Probe, Sandbox::ProbeOcr}) try {
         Sandbox box(role);
         Writer w;
@@ -212,10 +317,17 @@ static void Confinement() {
         w.Put(box.Give(h, FILE_READ_DATA | SYNCHRONIZE));
         w.Put(port);
         w.Put(GetCurrentProcessId());
+        w.Put(o.process);
+        w.Put(o.threads[0]);
+        w.Put(o.threads[1]);
+        w.Put(o.secret);
+        w.Text(o.folder);
+        w.Text(o.key);
         auto reply = box.Call(Op::Hello, w, [](double ms) { return 20000 - ms; });
         Reader in(reply);
         for (const char* what : kTries) {
             DWORD e = in.Get<DWORD>();
+            if (what == kTries[kScreen] && !screen) continue;
             if (role == Sandbox::ProbeOcr && what == kTries[4]) {  // a known exception, see Sandbox::Start
                 printf("     OCR sandbox CAN %s\n", what);
                 continue;

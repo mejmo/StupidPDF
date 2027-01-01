@@ -682,6 +682,8 @@ static void Follow(const Link& k) {
     else OpenUrl(k.url);
 }
 
+static bool OpensAddress(const OutlineItem& o) { return o.to.page < 0 && !o.url.empty(); }
+
 // Notes whether the mouse is over a link, and the address it would open.
 static void Hover(POINT p) {
     RECT bar = BarLayout().all;
@@ -695,12 +697,31 @@ static void Hover(POINT p) {
     }
 }
 
+// The same for the contents, where an entry can open a web page. Without a position: the mouse isn't there.
+static void HoverEntry(const POINT* p) {
+    std::wstring url;
+    TVHITTESTINFO hit{};
+    TVITEMW item{TVIF_PARAM};
+    if (p) hit.pt = *p;
+    if (p && g_tree && !g_staleItems && (item.hItem = TreeView_HitTest(g_tree, &hit)) != nullptr && TreeView_GetItem(g_tree, &item) &&
+        size_t(item.lParam) < g_outline.size() && OpensAddress(g_outline[item.lParam]))
+        url = LinkHint(g_outline[item.lParam].url);
+    if (url != g_hoverUrl) {
+        g_hoverUrl = url;
+        InvalidateRect(g_wnd, nullptr, FALSE);
+    }
+}
+
 // Scrolling and zooming move links under a mouse that stays where it is.
 static void UpdateHover() {
     POINT p;
     GetCursorPos(&p);
     if (WindowFromPoint(p) == g_wnd) {
         Hover(CursorPoint());
+    } else if (g_tree && WindowFromPoint(p) == g_tree) {
+        g_overLink = false;
+        ScreenToClient(g_tree, &p);
+        HoverEntry(&p);
     } else {
         g_overLink = false;
         g_hoverUrl.clear();
@@ -758,7 +779,7 @@ static LRESULT PaintOutlineItem(const NMTVCUSTOMDRAW* n) {
     static HBITMAP bmp;
     static DWORD* bits;
     static int bw, bh, dpi;
-    static HFONT bold, arrows;
+    static HFONT bold, arrows, leaves;
     int w = row.right - row.left, h = row.bottom - row.top;
     if (w <= 0 || h <= 0) return CDRF_SKIPDEFAULT;
     if (w != bw || h != bh) {
@@ -778,11 +799,13 @@ static LRESULT PaintOutlineItem(const NMTVCUSTOMDRAW* n) {
         SelectObject(mem, GetStockObject(SYSTEM_FONT));
         if (bold) DeleteObject(bold);
         if (arrows) DeleteObject(arrows);
+        if (leaves) DeleteObject(leaves);
         LOGFONTW f;
         GetObjectW(UiFont(), sizeof f, &f);
         f.lfWeight = FW_SEMIBOLD;
         bold = CreateFontIndirectW(&f);
         arrows = IconFont(mem, Px(10));
+        leaves = IconFont(mem, Px(13));
         dpi = g_dpi;
     }
     bool current = TreeView_GetSelection(g_tree) == item, hot = (n->nmcd.uItemState & CDIS_HOT) != 0;
@@ -804,6 +827,13 @@ static LRESULT PaintOutlineItem(const NMTVCUSTOMDRAW* n) {
         DrawTextW(mem, open ? L"\xE70D" : L"\xE76C", 1, &a, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
     RECT t{x, 0, w - Px(10), h};
+    if (OpensAddress(g_outline[i])) {  // leaves the document, which should be seen before the click
+        RECT a{t.right - Px(16), 0, t.right, h};
+        SelectObject(mem, leaves);
+        SetTextColor(mem, soft);
+        DrawTextW(mem, L"\xE8A7", 1, &a, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        t.right = a.left - Px(6);
+    }
     SelectObject(mem, current ? bold : UiFont());
     SetTextColor(mem, current || !g_outline[i].level ? ink : soft);
     DrawTextW(mem, g_outline[i].title.c_str(), -1, &t, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -915,13 +945,11 @@ static void ToggleOutline() {
 static LRESULT OnTreeNotify(const NMHDR* n) {
     if (n->code == NM_CUSTOMDRAW) return PaintOutlineItem(reinterpret_cast<const NMTVCUSTOMDRAW*>(n));
     if (g_staleItems) return 0;  // entries of a document that is closed by now
-    if (n->code == TVN_GETINFOTIPW) {  // an entry can also open a web page; say so before the click
+    if (n->code == TVN_GETINFOTIPW) {  // for titles that don't fit; an address is shown by HoverEntry
         auto* t = reinterpret_cast<NMTVGETINFOTIPW*>(const_cast<NMHDR*>(n));
         size_t i = size_t(t->lParam);
         if (i < g_outline.size() && t->cchTextMax > 0) {
-            const OutlineItem& o = g_outline[i];
-            std::wstring tip = o.to.page < 0 && !o.url.empty() ? ShortUrl(LinkHint(o.url), 400) : o.title;
-            lstrcpynW(t->pszText, tip.c_str(), t->cchTextMax);
+            lstrcpynW(t->pszText, g_outline[i].title.c_str(), t->cchTextMax);
         }
         return 0;
     }
@@ -2065,6 +2093,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         bool inTree = g_tree && m.hwnd == g_tree;
         bool typing = inTree || (g_edit && m.hwnd == g_edit);
         if (typing && !inTree && SearchKey(m)) continue;
+        if (inTree && m.message == WM_MOUSEMOVE) {
+            POINT p{GET_X_LPARAM(m.lParam), GET_Y_LPARAM(m.lParam)};
+            HoverEntry(&p);
+        }
+        if (inTree && m.message == WM_MOUSELEAVE) {
+            HoverEntry(nullptr);
+            UpdateHover();  // it may be over a link by now
+        }
         if (inTree && m.message == WM_KEYDOWN && (m.wParam == VK_ESCAPE || m.wParam == VK_RETURN)) {
             SetFocus(g_wnd);
             continue;

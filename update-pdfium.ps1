@@ -1,11 +1,21 @@
 # Replaces third_party\pdfium with the newest release of bblanchon/pdfium-binaries, without V8 (JavaScript).
 # The package must match the SHA-256 that GitHub lists and be signed by that project's own build.
 # Needs the GitHub CLI, signed in.  -Check: only says whether there is a newer one, and verifies its package.
-param([switch]$Check)
+# -Verify file: only checks that a pdfium.dll is the one this script once put here, by the SHA-256 it wrote down.
+param([switch]$Check, [string]$Verify)
 $ErrorActionPreference = 'Stop'
 $repo = 'bblanchon/pdfium-binaries'
 $package = 'pdfium-win-x64.tgz'
 $target = Join-Path $PSScriptRoot 'third_party/pdfium'
+$list = 'pdfium.dll.sha256'
+
+if ($Verify) {
+    $expected = (Get-Content (Join-Path $target $list) -TotalCount 1).Split(' ')[0]
+    $actual = (Get-FileHash $Verify -Algorithm SHA256).Hash.ToLower()
+    if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) { throw "$Verify has SHA-256 $actual, expected $expected" }
+    "$Verify is the verified one"
+    return
+}
 
 $current = [int](Select-String -Path (Join-Path $target 'VERSION') -Pattern '^BUILD=(\d+)').Matches[0].Groups[1].Value
 $json = gh api "repos/$repo/releases/latest"
@@ -38,12 +48,14 @@ try {
 
     "PDFium $current -> $latest"
     "$package SHA-256: $actual"
-    "pdfium.dll SHA-256: $((Get-FileHash "$temp/new/bin/pdfium.dll" -Algorithm SHA256).Hash.ToLower())"
+    $dll = (Get-FileHash "$temp/new/bin/pdfium.dll" -Algorithm SHA256).Hash.ToLower()
+    "pdfium.dll SHA-256: $dll"
     if ($Check) { return }
 
     Remove-Item "$temp/new/*" -Recurse -Include *.orig
     Remove-Item $target -Recurse -Force
     Copy-Item "$temp/new" $target -Recurse
+    [IO.File]::WriteAllText((Join-Path $target $list), "$dll *bin/pdfium.dll`n")
     $readme = Join-Path $PSScriptRoot 'README.md'
     $text = [IO.File]::ReadAllText($readme)
     [IO.File]::WriteAllText($readme, $text.Replace("chromium/$current", "chromium/$latest"))

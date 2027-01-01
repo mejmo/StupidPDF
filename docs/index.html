@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>StupidPDF – a PDF viewer that opens in 60 milliseconds</title>
-<meta name="description" content="A small, fast PDF viewer for Windows. Search, copy, OCR, print. No accounts, no editing. Free and open source.">
+<meta name="description" content="A small, fast and secure PDF viewer for Windows, written in pure C++. Search, copy, OCR, print. No accounts, no editing. Free and open source.">
 <meta property="og:title" content="StupidPDF">
-<meta property="og:description" content="A PDF viewer for Windows that opens in about 60 milliseconds.">
+<meta property="og:description" content="A PDF viewer for Windows in pure C++ that opens in about 60 milliseconds and reads files in a sandbox.">
 <meta property="og:image" content="https://mejmo.github.io/StupidPDF/screenshot-light.png">
 <link rel="icon" href="icon.svg">
 <style>
@@ -124,7 +124,7 @@
     <div class="hero">
       <div>
         <h1>Just opens PDFs. Fast.</h1>
-        <p>A PDF viewer for Windows that shows the first page about 60 milliseconds after you start it, and then stays out of your way.</p>
+        <p>Your PDF on screen in about 60 milliseconds. Pure C++, safely sandboxed.</p>
         <div class="get">
           <a class="btn" href="https://github.com/mejmo/StupidPDF/releases/latest">Download for Windows</a>
           <span>Free and open source, 5 MB<br>Windows 10 and 11</span>
@@ -156,6 +156,7 @@
       <div>
         <h2>Open before you notice</h2>
         <p>That is the whole way from starting the program to a fully drawn first page. A book of 1,000 pages takes no longer than a short letter.</p>
+        <p>It is pure C++ on plain Windows: no Electron, no .NET, no runtime to install. There is simply less to start.</p>
         <table>
           <tr><th>Text<span>20 pages</span></th><td>61 ms</td></tr>
           <tr><th>Book<span>1,000 pages</span></th><td>62 ms</td></tr>
@@ -204,6 +205,7 @@
       <div>
         <h2>A bad PDF can’t get far</h2>
         <p>Files from strangers can be made to attack the program that opens them. StupidPDF reads them in a separate process that Windows keeps locked up. If one crashes it, the window stays and tells you.</p>
+        <p>Every change is tested with thousands of damaged files, and with attempts to get out of that process. Releases are signed.</p>
         <p>JavaScript in PDFs never runs, and links show their real address before you click. <a href="https://github.com/mejmo/StupidPDF/blob/main/DEVELOPMENT.md#security">What the sandbox does and doesn’t protect</a></p>
       </div>
       <div>
@@ -213,6 +215,7 @@
         <li>Your other files <b>No</b></li>
         <li>The network <b>No</b></li>
         <li>The clipboard <b>No</b></li>
+        <li>Your screen <b>No</b></li>
         <li>Other programs <b>No</b></li>
       </ul>
       </div>
@@ -229,7 +232,7 @@
 </main>
 
 <footer class="text">
-  <div class="wrap"><span>© 2027 DevelMagic s.r.o.</span><a href="https://github.com/mejmo/StupidPDF">Source code</a><a href="https://github.com/mejmo/StupidPDF/blob/main/LICENSE">Apache License 2.0</a><a href="https://github.com/mejmo/StupidPDF/issues">Report a problem</a></div>
+  <div class="wrap"><span>© 2027 DevelMagic s.r.o.</span><a href="https://github.com/mejmo/StupidPDF">Source code</a><a href="https://github.com/mejmo/StupidPDF/blob/main/LICENSE">Apache License 2.0</a><a href="https://github.com/mejmo/StupidPDF/issues">Report a problem</a><a href="https://github.com/mejmo/StupidPDF/blob/main/SECURITY.md">Security</a></div>
 </footer>
 
 <script>
