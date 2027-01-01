@@ -275,7 +275,8 @@ struct Engine::Impl {
     // too long, the rest of the document stays usable in a new sandbox.
     void Recover(const Task& t, const Lost& lost) {
         if (print) EndPrint(PRINT_FAILED);
-        bool replaced, wanted = t.kind != RENDER || StillWanted(t.want);
+        bool replaced;
+        Need need = t.kind == RENDER ? StillWanted(t.want) : NEEDED_NOW;
         {
             std::lock_guard<std::mutex> lk(m);
             replaced = openPending;
@@ -301,8 +302,8 @@ struct Engine::Impl {
             std::lock_guard<std::mutex> lk(m);
             if (t.kind == OUTLINE) outlineWanted = false;
             if (t.kind == SIZES) sizesKnown = int(sizes.size());
-            if (busyPage >= 0 && wanted) {
-                if (t.kind == RENDER && t.want.prefetch) slow.insert(busyPage);
+            if (busyPage >= 0 && need != NOT_NEEDED) {
+                if (need == NEEDED_LATER || (t.kind == RENDER && t.want.prefetch)) slow.insert(busyPage);
                 else tell = bad.insert(busyPage).second;
             }
         }
@@ -398,13 +399,14 @@ struct Engine::Impl {
 
     // ---- rendering ----
 
-    bool StillWanted(const Want& t) {
+    enum Need { NOT_NEEDED, NEEDED_LATER, NEEDED_NOW };  // later: to be ready in advance
+    Need StillWanted(const Want& t) {
         std::lock_guard<std::mutex> lk(m);
-        if (openPending) return false;
+        if (openPending) return NOT_NEEDED;
         for (auto& w : wants)
             if (w.page == t.page && w.detail == t.detail && w.w == t.w && w.h == t.h && w.rotation == t.rotation &&
-                w.dark == t.dark && Covers(t.area, w.need)) return true;
-        return false;
+                w.dark == t.dark && Covers(t.area, w.need)) return w.prefetch ? NEEDED_LATER : NEEDED_NOW;
+        return NOT_NEEDED;
     }
 
     // A bitmap in memory that can be shared with the sandbox. Null if there isn't enough.
@@ -467,8 +469,13 @@ struct Engine::Impl {
                 if (it != bitmaps.end() && it->second == bmp) bitmaps.erase(it);
             };
             try {
-                double shown = 0;
-                done = Draw(Op::Render, t, t.dark, section, t.prefetch ? kPrefetchMs : kPatienceMs, [&] { return !StillWanted(t); }, kProgressMs, [&](double ms) {
+                double shown = 0, start = NowMs();
+                // After scrolling on, the page may still be wanted in advance, but must not keep the visible one waiting for long.
+                auto unwanted = [&] {
+                    Need need = StillWanted(t);
+                    return need == NOT_NEEDED || (need == NEEDED_LATER && NowMs() - start > kPrefetchMs);
+                };
+                done = Draw(Op::Render, t, t.dark, section, t.prefetch ? kPrefetchMs : kPatienceMs, unwanted, kProgressMs, [&](double ms) {
                     if (ms - shown < kProgressMs) return;
                     shown = ms;
                     ShowPartial(t, bmp);

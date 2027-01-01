@@ -157,6 +157,7 @@ static void UpdateWants() {
     std::vector<int> text;
     if (!PageCount()) return;
     int first = PageAt(g_sy), last = PageAt(g_sy + g_ch - 1), cur = CurrentPage();
+    if (first < last && PageRect(first).bottom <= 0) first++;  // only the gap below it is visible
     RECT view{0, 0, g_cw, g_ch};
     auto add = [&](int i, bool prefetch) {
         int w = PageW(i), h = PageH(i);

@@ -283,7 +283,13 @@ def t_hang():
     try:
         a = App(path('hang.pdf'), 1000, 700, 3000); a.ready(); first = child(a); a.cmd(CMD['page_fit']); a.cmd(CMD['nextpage']); time.sleep(1); a.cmd(CMD['nextpage']); t = time.time()
         wait(lambda: sandboxes(a.p.pid)[0] not in ([], [first]), 15); left = time.time() - t; second = child(a)
-        a.cmd(CMD['prevpage']); t = time.time(); wait(lambda: sandboxes(a.p.pid)[0] not in ([], [first], [second]), 45); stuck = time.time() - t
+        gone = [[], [first], [second]]
+        def ended(limit):
+            """Waits until the sandbox has been replaced once more."""
+            t = time.time(); wait(lambda: sandboxes(a.p.pid)[0] not in gone, limit); gone.append([child(a)]); return time.time() - t
+        ended(12)  # preparing the page in advance is given up
+        a.cmd(CMD['prevpage']); time.sleep(2); a.cmd(CMD['nextpage']); left = max(left, ended(12))  # drawn because it is looked at, then left
+        a.cmd(CMD['prevpage']); stuck = ended(45)
         time.sleep(.5); image(a, 'hang'); third = child(a); a.cmd(CMD['all']); text = a.copy(20); assert 'First' in text and 'Third' in text, text
         time.sleep(1); assert child(a) == third, 'tried again'; return f'ended {left:.0f} s after leaving the page, {stuck:.0f} s while looking at it; the rest works'
     finally: a and (a.kill(), a.p.wait(10)); os.remove(path('hang.pdf'))
