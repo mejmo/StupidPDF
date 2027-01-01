@@ -38,6 +38,10 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -NoInstaller
 
+      - name: Unit tests
+        shell: pwsh
+        run: build/unittest/Release/unit_test.exe
+
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'

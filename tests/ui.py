@@ -15,7 +15,7 @@ sig(k.GlobalLock, P, P); sig(k.GlobalUnlock, W.BOOL, P); sig(k.GlobalAlloc, P, C
 sig(g.CreateCompatibleDC, P, P); sig(g.CreateCompatibleBitmap, P, P, C.c_int, C.c_int); sig(g.SelectObject, P, P, P)
 sig(g.GetDIBits, C.c_int, P, P, C.c_uint, C.c_uint, P, P, C.c_uint)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(ROOT, 'build', 'Release', 'StupidPDF.exe')
+EXE = os.environ.get('STUPIDPDF_EXE') or os.path.join(ROOT, 'build', 'Release', 'StupidPDF.exe')
 
 def wait(f, t=10):
     e = time.time() + t

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "engine.h"
+#include "links.h"
 #include "print.h"
 #include "resource.h"
 #include "settings.h"
@@ -602,10 +603,9 @@ static void OnGoTo(int page, int x, int y) {
 
 static void OpenUrl(const std::wstring& url) {
     // PDFs come from anywhere: only addresses for a browser or mail program, never files or programs.
-    bool ok = false;
-    for (const wchar_t* scheme : {L"http://", L"https://", L"mailto:"}) ok |= !_wcsnicmp(url.c_str(), scheme, wcslen(scheme));
-    if (ok) ShellExecuteW(g_wnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    else ShowHint(L"This kind of link is not opened: " + url.substr(0, 80));
+    std::wstring clean = CleanUrl(url);
+    if (clean.empty()) ShowHint(LinkHint(url));
+    else ShellExecuteW(g_wnd, L"open", clean.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 static bool LinkAt(int x, int y, Link& out) {
@@ -628,16 +628,28 @@ static void Follow(const Link& k) {
     else OpenUrl(k.url);
 }
 
-// Cursor shape, and the address of a web link before it is clicked.
+// Notes whether the mouse is over a link, and the address it would open.
 static void Hover(POINT p) {
     RECT bar = BarLayout().all;
     bool overBar = g_searchOpen && PtInRect(&bar, p);
     Link k;
     g_overLink = !overBar && !g_selecting && LinkAt(p.x, p.y, k);
-    std::wstring url = g_overLink && k.to.page < 0 ? k.url.substr(0, 120) : L"";
+    std::wstring url = g_overLink && k.to.page < 0 ? LinkHint(k.url) : L"";
     if (url != g_hoverUrl) {
         g_hoverUrl = url;
         InvalidateRect(g_wnd, nullptr, FALSE);
+    }
+}
+
+// Scrolling and zooming move links under a mouse that stays where it is.
+static void UpdateHover() {
+    POINT p;
+    GetCursorPos(&p);
+    if (WindowFromPoint(p) == g_wnd) {
+        Hover(CursorPoint());
+    } else {
+        g_overLink = false;
+        g_hoverUrl.clear();
     }
 }
 
@@ -693,7 +705,7 @@ static void OnOutline() {
         INITCOMMONCONTROLSEX ic{sizeof ic, ICC_TREEVIEW_CLASSES};
         InitCommonControlsEx(&ic);
         g_tree = CreateWindowExW(0, WC_TREEVIEWW, L"Contents", WS_CHILD | WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS |
-                                 TVS_FULLROWSELECT | TVS_TRACKSELECT, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
+                                 TVS_FULLROWSELECT | TVS_TRACKSELECT | TVS_INFOTIP, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
         ThemeOutline();
     }
     g_fillingTree = true;
@@ -734,6 +746,16 @@ static void ToggleOutline() {
 }
 
 static LRESULT OnTreeNotify(const NMHDR* n) {
+    if (n->code == TVN_GETINFOTIPW) {  // an entry can also open a web page; say so before the click
+        auto* t = reinterpret_cast<NMTVGETINFOTIPW*>(const_cast<NMHDR*>(n));
+        size_t i = size_t(t->lParam);
+        if (i < g_outline.size() && t->cchTextMax > 0) {
+            const OutlineItem& o = g_outline[i];
+            std::wstring tip = o.to.page < 0 && !o.url.empty() ? ShortUrl(LinkHint(o.url), 400) : o.title;
+            lstrcpynW(t->pszText, tip.c_str(), t->cchTextMax);
+        }
+        return 0;
+    }
     if (n->code == TVN_SELCHANGEDW && !g_fillingTree) {
         auto* t = reinterpret_cast<const NMTREEVIEWW*>(n);
         size_t i = size_t(t->itemNew.lParam);
@@ -927,6 +949,33 @@ static int RecentAt(POINT p) {
     return -1;
 }
 
+static RECT HintBox(HDC dc, const std::wstring& text, UINT format) {
+    RECT t{0, 0, max(1, g_cw - Px(44)), 0};
+    DrawTextW(dc, text.c_str(), -1, &t, DT_CALCRECT | DT_NOPREFIX | (format & ~DT_END_ELLIPSIS));
+    int w = min(int(t.right) + Px(28), g_cw - Px(16)), h = t.bottom + Px(16);
+    return {(g_cw - w) / 2, g_ch - h - Px(20), (g_cw + w) / 2, g_ch - Px(20)};
+}
+
+static void PaintHint(HDC dc, const std::wstring& text, UINT format) {
+    RECT b = HintBox(dc, text, format);
+    static HBRUSH dark = CreateSolidBrush(RGB(32, 33, 36));
+    FillRect(dc, &b, dark);
+    if (!(format & DT_SINGLELINE)) InflateRect(&b, -Px(14), -Px(8));
+    DrawTextW(dc, text.c_str(), -1, &b, DT_NOPREFIX | format);
+}
+
+// The address of the link under the mouse, on as many lines as its domain needs.
+static void PaintAddress(HDC dc) {
+    const UINT f = DT_WORDBREAK | DT_EDITCONTROL;  // together these break anywhere
+    std::wstring text;
+    for (size_t n = 1000; n > 10; n = n * 3 / 4) {
+        text = ShortUrl(g_hoverUrl, n);
+        RECT b = HintBox(dc, text, f);
+        if (b.bottom - b.top <= g_ch / 3) break;
+    }
+    PaintHint(dc, text, f);
+}
+
 static void Paint() {
     PAINTSTRUCT ps;
     HDC wdc = BeginPaint(g_wnd, &ps);
@@ -983,16 +1032,9 @@ static void Paint() {
     } else if (!g_message.empty()) {
         PaintStart(dc);
     }
-    const std::wstring& hint = g_hint.empty() ? g_hoverUrl : g_hint;
-    if (!hint.empty()) {
-        RECT t{};
-        DrawTextW(dc, hint.c_str(), -1, &t, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        int w = min(int(t.right) + Px(28), g_cw - Px(16)), h = t.bottom + Px(16);
-        RECT b{(g_cw - w) / 2, g_ch - h - Px(20), (g_cw + w) / 2, g_ch - Px(20)};
-        static HBRUSH dark = CreateSolidBrush(RGB(32, 33, 36));
-        FillRect(dc, &b, dark);
-        DrawTextW(dc, hint.c_str(), -1, &b, DT_END_ELLIPSIS | DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    }
+    // The address goes before any other message: it has to be seen before the click.
+    if (!g_hoverUrl.empty()) PaintAddress(dc);
+    else if (!g_hint.empty()) PaintHint(dc, g_hint, DT_END_ELLIPSIS | DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (g_searchOpen) PaintSearchBar(dc);
     BitBlt(wdc, g_ox, 0, g_cw, g_ch, dc, 0, 0, SRCCOPY);
     if (g_ox) {
@@ -1432,7 +1474,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NOTIFY:
             if (reinterpret_cast<NMHDR*>(lp)->hwndFrom == g_tree) return OnTreeNotify(reinterpret_cast<NMHDR*>(lp));
             break;
-        case WM_PAINT: Paint(); return 0;
+        case WM_PAINT:
+            UpdateHover();
+            Paint();
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE: {
             if (wp == SIZE_MINIMIZED || g_inLayout) return 0;
