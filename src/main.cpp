@@ -1770,10 +1770,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+// Nothing here needs these, but someone who gets in through a PDF would. Programs may still be started and code
+// generated, as opening links and printer drivers depend on it.
+static void Harden() {
+    PROCESS_MITIGATION_IMAGE_LOAD_POLICY images{};
+    images.NoRemoteImages = images.NoLowMandatoryLabelImages = 1;
+    SetProcessMitigationPolicy(ProcessImageLoadPolicy, &images, sizeof images);
+    PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY extensions{};
+    extensions.DisableExtensionPoints = 1;
+    SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, &extensions, sizeof extensions);
+    PROCESS_MITIGATION_FONT_DISABLE_POLICY fonts{};
+    fonts.DisableNonSystemFonts = 1;
+    SetProcessMitigationPolicy(ProcessFontDisablePolicy, &fonts, sizeof fonts);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     // Never load DLLs from the folder a PDF happens to be in.
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     SetDllDirectoryW(L"");
+    Harden();
     g_inst = inst;
 
     std::wstring file;

@@ -172,6 +172,22 @@ def simple(content=b'BT /F1 9 Tf 40 700 Td (x) Tj ET', root=b''):
             3: b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R>>',
             4: stream(b'', content), 5: b'<</Type/Font/Subtype/Type1/BaseFont/Courier>>'}
 
+def t_protections():
+    """What Windows says about the running program, and whether the file is marked for shadow stacks."""
+    a = start('book.pdf')
+    try:
+        k.OpenProcess.restype = P; h = P(k.OpenProcess(0x400, False, a.p.pid)); got = {}
+        for name, policy, bits in (('DEP', 0, 1), ('ASLR', 1, 1), ('extension points', 6, 1), ('CFG', 7, 1), ('fonts', 9, 1), ('DLLs', 10, 3)):
+            v = (W.DWORD * 2)(); assert k.GetProcessMitigationPolicy(h, policy, v, 8 if policy == 0 else 4), (name, C.GetLastError()); got[name] = v[0] & bits == bits
+        v = W.DWORD(); stack = k.GetProcessMitigationPolicy(h, 15, C.byref(v), 4) and v.value & 1; k.CloseHandle(h)
+    finally: a.kill()
+    b = open(EXE, 'rb').read(); word = lambda at, n=4: int.from_bytes(b[at:at + n], 'little'); pe = word(0x3c); opt = pe + 24
+    sections = [opt + word(pe + 20, 2) + 40 * i for i in range(word(pe + 6, 2))]; rva = word(opt + 112 + 6 * 8)
+    at = next(word(x + 20) + rva - word(x + 12) for x in sections if word(x + 12) <= rva < word(x + 12) + word(x + 16))
+    entries = [at + 28 * i for i in range(word(opt + 112 + 6 * 8 + 4) // 28)]
+    got['CETCOMPAT'] = any(word(e + 12) == 20 and word(word(e + 24)) & 1 for e in entries)
+    assert all(got.values()), got; return ', '.join(got) + '; shadow stack ' + ('on' if stack else 'not supported on this computer')
+
 def t_limits():
     """Files made to use up memory or freeze the window. Runs with 1.5 GB at most; the files are deleted afterwards."""
     files = {}

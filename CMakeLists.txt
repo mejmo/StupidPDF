@@ -12,7 +12,7 @@ target_compile_definitions(StupidPDF PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEA
 target_compile_options(StupidPDF PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8 /permissive- /guard:cf>)
 target_link_libraries(StupidPDF PRIVATE ${PDFIUM}/lib/pdfium.dll.lib user32 gdi32 msimg32 shell32 comdlg32 winspool normaliz advapi32 comctl32 uxtheme dwmapi windowsapp delayimp)
 # Loaded on first use, so they don't slow down startup.
-target_link_options(StupidPDF PRIVATE /MANIFEST:NO /GUARD:CF /STACK:8388608
+target_link_options(StupidPDF PRIVATE /MANIFEST:NO /GUARD:CF /CETCOMPAT /STACK:8388608
     /DELAYLOAD:pdfium.dll /DELAYLOAD:comdlg32.dll /DELAYLOAD:msimg32.dll /DELAYLOAD:winspool.drv /DELAYLOAD:comctl32.dll /DELAYLOAD:uxtheme.dll /DELAYLOAD:dwmapi.dll)
 set_property(TARGET StupidPDF PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 add_custom_command(TARGET StupidPDF POST_BUILD
