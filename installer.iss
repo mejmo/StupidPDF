@@ -22,6 +22,10 @@ OutputBaseFilename={#App}-Setup-{#Version}
 Compression=lzma2/max
 SolidCompression=yes
 ChangesAssociations=yes
+#ifdef SignedUninstaller
+SignedUninstaller=yes
+SignedUninstallerDir=build\uninstaller
+#endif
 
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
