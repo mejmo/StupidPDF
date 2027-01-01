@@ -55,12 +55,23 @@ def clean_settings():
             clear()
             for name, value, kind in old: winreg.SetValueEx(k, name, 0, kind, value)
 
-def confine(process, mb):
+def confine(process, mb, alone=False):
     """Limits the memory of a program and everything it starts, for files that try to use it all up."""
     k.CreateJobObjectW.restype = P; job = k.CreateJobObjectW(None, None)
-    info = (C.c_uint64 * 18)(); info[2] = 0x2200; info[15] = mb << 20  # JOB_MEMORY and KILL_ON_JOB_CLOSE
+    info = (C.c_uint64 * 18)(); info[2] = 0x2200 | (8 if alone else 0); info[15] = mb << 20  # JOB_MEMORY and KILL_ON_JOB_CLOSE
+    if alone: info[5] = 1  # it can't start any other process
     assert k.SetInformationJobObject(P(job), 9, info, C.sizeof(info)) and k.AssignProcessToJobObject(P(job), P(int(process._handle))), C.GetLastError()
     return job
+
+def sandboxes(pid):
+    """Process ids of what a program has started: those that are our sandbox, and any others."""
+    class PE(C.Structure): _fields_ = [('size', W.DWORD), ('usage', W.DWORD), ('pid', W.DWORD), ('heap', C.c_size_t), ('module', W.DWORD), ('threads', W.DWORD), ('parent', W.DWORD), ('pri', W.LONG), ('flags', W.DWORD), ('exe', C.c_wchar * 260)]
+    k.CreateToolhelp32Snapshot.restype = P; snap = P(k.CreateToolhelp32Snapshot(2, 0)); e = PE(); e.size = C.sizeof(e); ours, others = [], []
+    more = k.Process32FirstW(snap, C.byref(e))
+    while more:
+        if e.parent == pid: (ours if e.exe.lower() == os.path.basename(EXE).lower() else others).append(e.pid)
+        more = k.Process32NextW(snap, C.byref(e))
+    k.CloseHandle(snap); return ours, others
 
 def memory(pid):
     """Peak private memory in MB."""
@@ -68,10 +79,11 @@ def memory(pid):
     assert k.K32GetProcessMemoryInfo(P(h), c, 80); k.CloseHandle(P(h)); return c[8] >> 20
 
 class App:
-    def __init__(s, f, w=1000, h=1200, mb=0):
+    def __init__(s, f, w=1000, h=1200, mb=0, alone=False):
         si = subprocess.STARTUPINFO(); si.dwFlags = 1; si.wShowWindow = 4  # show without stealing focus
-        s.p = subprocess.Popen([EXE] + ([f] if f else []), startupinfo=si)
-        if mb: s.job = confine(s.p, mb)
+        s.p = subprocess.Popen([EXE] + ([f] if f else []), startupinfo=si, creationflags=4 if mb or alone else 0)
+        if mb or alone:  # started suspended, so that the limits are there first
+            s.job = confine(s.p, mb or 4000, alone); C.WinDLL('ntdll').NtResumeProcess(P(int(s.p._handle)))
         s.h = wait(s.find)
         if w: u.SetWindowPos(s.h, None, 40, 20, w, h, 0x14)
     def find(s):

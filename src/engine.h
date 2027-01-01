@@ -1,4 +1,4 @@
-// PDF engine: all PDFium work happens on one worker thread, so the UI never blocks.
+// PDF engine: PDFium runs in a sandbox (see sandbox.h), and one worker thread talks to it, so the UI never blocks.
 // The UI says what it wants to see (SetWants); the worker renders it, most urgent first,
 // and abandons a render as soon as it is no longer wanted.
 #pragma once
@@ -24,8 +24,10 @@ enum {
     WM_ENG_OCRALL,               // wParam: pages done, lParam: pages in total
     WM_ENG_GOTO,                 // wParam: page, lParam: x << 32 | y, in points from its top-left
     WM_ENG_OUTLINE,              // the table of contents is ready
+    WM_ENG_BADPAGE,              // wParam: page that is left out, as it takes forever
 };
-enum OpenResult { OPEN_OK, OPEN_PASSWORD, OPEN_NOTFOUND, OPEN_BAD, OPEN_NOENGINE };
+enum OpenResult { OPEN_OK, OPEN_PASSWORD, OPEN_NOTFOUND, OPEN_BAD, OPEN_NOENGINE,
+                  OPEN_NOSANDBOX, OPEN_SLOW, OPEN_CRASHED };  // the last one can also come later, while reading
 enum OcrResult { OCR_OK, OCR_NOTHING, OCR_NOLANGUAGE, OCR_FAILED };
 
 enum PrintState { PRINT_PROGRESS, PRINT_DONE, PRINT_CANCELLED, PRINT_FAILED };
@@ -120,6 +122,7 @@ struct PrintJob;  // print.h
 
 class Engine {
 public:
+    void Prepare();  // optional: starts the sandbox, to save time before there is a window
     void Start(HWND notify);
     void Open(std::wstring path, std::string password);
     void SetWants(std::vector<Want> render, std::vector<int> text, int currentPage);
@@ -145,6 +148,7 @@ public:
     void CancelPrint();
 
     std::vector<PageSize> Sizes();
+    DWORD LastError();  // Windows' reason for OPEN_NOSANDBOX and OPEN_CRASHED
     std::shared_ptr<PageBitmap> Bitmap(int page, bool detail);
     std::shared_ptr<TextLayer> Text(int page);
 
@@ -157,5 +161,6 @@ private:
 struct OcrLanguage { std::wstring tag, name; };
 std::vector<OcrLanguage> OcrLanguages();  // installed ones, Windows' own preference first; UI thread only
 int OcrMaxDimension();
+// The one below runs in a sandbox.
 // Recognizes a top-down BGRA image; boxes are returned in image pixels.
 OcrResult RecognizeText(const void* bgra, int w, int h, const std::wstring& language, TextLayer& out);

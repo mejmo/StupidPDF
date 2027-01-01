@@ -13,6 +13,7 @@
 #include "links.h"
 #include "print.h"
 #include "resource.h"
+#include "sandbox.h"
 #include "settings.h"
 #include "theme.h"
 
@@ -1192,6 +1193,17 @@ static void OnOpened(OpenResult r) {
         case OPEN_NOTFOUND:
             if (GetFileAttributesW(g_path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) RemoveRecent(g_path);
             g_message = L"Can\x2019t read " + name + L".\n\nIt may have been moved, or you may not have permission to open it."; break;
+        case OPEN_NOSANDBOX:
+            g_message = L"Can\x2019t open " + name + L" safely.\n\nWindows could not set up the protected process that reads PDFs (error " +
+                        std::to_wstring(g_eng.LastError()) + L"). Nothing was opened."; break;
+        case OPEN_SLOW: g_message = name + L" takes too long to open.\n\nIt is probably damaged. Press F5 to try again."; break;
+        case OPEN_CRASHED:
+            // If it happened on a page in the middle, going back there would only repeat it.
+            KillTimer(g_wnd, TIMER_REMEMBER);
+            for (auto& k : LoadRecents())
+                if (!_wcsicmp(k.path.c_str(), g_path.c_str())) { k.page = 0; k.x = k.y = 0; SaveRecent(k); break; }
+            g_message = name + L" was closed, as reading it failed.\n\nIt may be damaged, or made to cause harm.\nPress F5 to try again from the first page.";
+            break;
         case OPEN_NOENGINE: g_message = L"pdfium.dll is missing.\n\nReinstall StupidPDF."; break;
         default: g_message = L"Can\x2019t open " + name + L".\n\nIt is damaged, or not a PDF."; break;
     }
@@ -1720,6 +1732,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ENG_PRINT: OnPrint(PrintState(wp), int(lp >> 32), int(lp & 0xFFFFFFFF)); return 0;
         case WM_ENG_FOUND: OnFound(); return 0;
         case WM_ENG_OUTLINE: OnOutline(); return 0;
+        case WM_ENG_BADPAGE: ShowHint(L"Page " + std::to_wstring(wp + 1) + L" takes too long to read and was left out.", 6000); return 0;
         case WM_ENG_GOTO: OnGoTo(int(wp), int(lp >> 32), int(lp & 0xFFFFFFFF)); return 0;
         case WM_ENG_OCRALL:
             if (!g_ocrAll) return 0;
@@ -1785,6 +1798,7 @@ static void Harden() {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    if (int r = SandboxMain(); r >= 0) return r;  // this process only reads a PDF for another one
     // Never load DLLs from the folder a PDF happens to be in.
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     SetDllDirectoryW(L"");
@@ -1796,8 +1810,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--bench") && i + 1 < argc) g_bench = argv[++i];
-        else file = argv[i];
+        else if (!wcscmp(argv[i], L"--uninstall")) {
+            RemoveSandboxProfile();
+            return 0;
+        } else file = argv[i];
     }
+
+    g_eng.Prepare();
 
     WNDCLASSEXW wc{sizeof wc};
     wc.style = CS_DBLCLKS;

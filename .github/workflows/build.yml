@@ -59,12 +59,21 @@ jobs:
         shell: pwsh
         run: python tests/feature_test.py
 
+      - name: Damaged files, in the sandbox
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target fuzz
+          if ($LASTEXITCODE) { throw 'build failed' }
+          python tests/fuzz.py build/fuzz/Release/fuzz.exe 45 $env:GITHUB_RUN_NUMBER
+
       - name: Damaged files, with AddressSanitizer
         shell: pwsh
         run: |
           cmake -S . -B build/asan -G 'Visual Studio 17 2022' -A x64 -DASAN=ON
-          cmake --build build/asan --config Release --target fuzz
+          cmake --build build/asan --config Release --target fuzz unit_test
           if ($LASTEXITCODE) { throw 'build failed' }
+          build/asan/unittest/Release/unit_test.exe
+          if ($LASTEXITCODE) { throw 'unit tests failed' }
           python tests/fuzz.py build/asan/fuzz/Release/fuzz.exe 45 $env:GITHUB_RUN_NUMBER
 
       - uses: actions/upload-artifact@v7

@@ -1,34 +1,22 @@
 #include "engine.h"
-#include <emmintrin.h>
 #include <algorithm>
 #include <cmath>
-#include <list>
+#include <set>
 #include <thread>
-#include "fpdf_annot.h"
-#include "fpdf_doc.h"
-#include "fpdf_edit.h"
-#include "fpdf_flatten.h"
-#include "fpdf_formfill.h"
-#include "fpdf_progressive.h"
-#include "fpdf_text.h"
-#include "fpdfview.h"
-#include "links.h"
 #include "print.h"
+#include "sandbox.h"
 
 static const size_t kBitmapBudget = 256u << 20;
 static const size_t kMaxTextLayers = 64;
-static const size_t kMaxOpenPages = 8;
-// Far more than real documents have. Without limits a small file can fill the memory.
-static const size_t kMaxLinks = 5000;             // on a page
-static const size_t kMaxLinkText = 1u << 20;      // characters in all addresses of a page
-static const size_t kMaxOutlineItems = 20000;
-static const size_t kMaxOutlineText = 4u << 20;   // characters in all titles and addresses, as they are in the file
-static const size_t kMaxTitle = 500;              // characters kept of each
-static const double kMaxOutlineMs = 5000;
-static const int kDarkGain = 209;  // black becomes light gray, not glaring white
 static const int kMaxOcrThreads = 3;  // for whole documents; leaves room for everything else
 static const double kProgressMs = 150;  // how often a slow page is shown while it is drawn
-static const LONGLONG kLoadToMemory = 32 << 20;  // smaller files are read whole, leaving them unlocked
+static const size_t kMaxKept = size_t(128) << 20;  // characters of page texts kept for searching, and copied at once
+static const int kMaxMatches = 1000000;
+// How long the sandbox may take before it is ended: for what the user is waiting for, for a page that is only
+// prepared, for a strip of a printed page, and for something that is no longer wanted.
+static const double kPatienceMs = 30000, kPrefetchMs = 5000, kPrintMs = 60000, kUnwantedMs = 2000;
+static const int kPrintDpi = 600;
+static const int kStripPixels = 16 << 20;
 
 using Key = std::pair<int, bool>;  // page, detail
 
@@ -106,6 +94,7 @@ static std::wstring Fold(const std::vector<Glyph>& glyphs, std::vector<int>* ind
 
 struct Engine::Impl {
     HWND hwnd = nullptr;
+    HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);  // the UI changed its mind while the sandbox is busy
     std::mutex m;
     std::condition_variable cv;
     std::atomic<unsigned> epoch{0};  // bumped whenever the UI changes its mind
@@ -114,7 +103,6 @@ struct Engine::Impl {
     bool openPending = false;
     std::wstring path;
     std::string password;
-    std::string openedPassword;  // of the document that is open now
     unsigned docId = 0;
     std::vector<Want> wants;
     std::vector<int> textWants;
@@ -141,20 +129,22 @@ struct Engine::Impl {
     int matchCount = 0;
     std::map<int, std::vector<Match>> matches;                  // by page
     std::map<int, std::shared_ptr<std::wstring>> folded;        // page texts, so refining a search is instant
+    size_t foldedSize = 0;  // characters in them
+    DWORD lastError = 0;
     std::atomic<bool> foundPosted{false};
     std::unique_ptr<PrintJob> newPrint;
     bool printing = false;
     std::atomic<bool> printCancel{false};
+    std::set<int> bad, slow;  // pages that the sandbox couldn't handle in time; slow: only not prepared in advance
+    std::vector<std::shared_ptr<Sandbox>> idleOcr;
 
     // --- worker thread only ---
-    FPDF_DOCUMENT doc = nullptr;
-    FPDF_FORMHANDLE form = nullptr;  // only used to draw filled-in form fields
-    FPDF_FORMFILLINFO formInfo{};
-    std::shared_ptr<std::vector<unsigned char>> memory;  // shared with a print job
-    HANDLE file = INVALID_HANDLE_VALUE;
-    FPDF_FILEACCESS access{};
+    Sandbox pdf{Sandbox::Pdf};
+    bool open = false;  // the sandbox has a document
+    std::wstring openPath;
+    std::string openPassword;
     int sizesKnown = 0;
-    std::list<std::pair<int, FPDF_PAGE>> pages;  // most recently used first
+    int busyPage = -1;  // the one being worked on, to know which one to blame
 
     enum Kind { GOTO, OUTLINE, PRINTSTART, PRINT, RENDER, TEXT, OCR, SEARCH, COPY, SIZES, OPEN };
     struct Task { Kind kind; Want want; int page; };
@@ -173,10 +163,10 @@ struct Engine::Impl {
     bool Pick(Task& t) {
         if (newPrint) { t.kind = PRINTSTART; return true; }  // before the document can change
         if (openPending) { t.kind = OPEN; return true; }
-        if (!doc) { t.kind = PRINT; return printing; }
+        if (!open) { t.kind = PRINT; return printing; }
         if (gotoTarget) { t.kind = GOTO; return true; }
         for (auto& w : wants)
-            if (!w.prefetch && !Satisfied(w)) { t.kind = RENDER; t.want = w; return true; }
+            if (!w.prefetch && !bad.count(w.page) && !Satisfied(w)) { t.kind = RENDER; t.want = w; return true; }
         for (int p : textWants)
             if (!texts.count(p) || !links.count(p)) { t.kind = TEXT; t.page = p; return true; }
         if (printing) { t.kind = PRINT; return true; }
@@ -185,117 +175,164 @@ struct Engine::Impl {
         if (Searching()) { t.kind = SEARCH; return true; }
         if (copying) { t.kind = COPY; return true; }
         for (auto& w : wants)
-            if (w.prefetch && !Satisfied(w)) { t.kind = RENDER; t.want = w; return true; }
+            if (w.prefetch && !bad.count(w.page) && !slow.count(w.page) && !Satisfied(w)) { t.kind = RENDER; t.want = w; return true; }
         if (sizesKnown < int(sizes.size())) { t.kind = SIZES; return true; }
         if (!ocrQueue.empty() && ocrRunning < kMaxOcrThreads) { t.kind = OCR; return true; }
         return false;
     }
 
     void Run() {
-        wchar_t exe[MAX_PATH * 4];
-        GetModuleFileNameW(nullptr, exe, _countof(exe));
-        std::wstring dll(exe);
-        dll = dll.substr(0, dll.find_last_of(L'\\') + 1) + L"pdfium.dll";
-        if (!LoadLibraryExW(dll.c_str(), nullptr, 0)) {
-            Post(WM_ENG_OPENED, OPEN_NOENGINE);
-            return;
+        try {
+            pdf.Start();  // while the window is being made
+        } catch (const Lost&) {  // will be tried again, and reported, when a file is opened
         }
-        FPDF_LIBRARY_CONFIG cfg{};
-        cfg.version = 2;
-        FPDF_InitLibraryWithConfig(&cfg);
         for (;;) {
             Task t{};
             {
                 std::unique_lock<std::mutex> lk(m);
                 cv.wait(lk, [&] { return Pick(t); });
             }
-            switch (t.kind) {
-                case PRINTSTART: StartPrint(); break;
-                case PRINT: DoPrint(); break;
-                case OPEN: DoOpen(); break;
-                case RENDER: DoRender(t.want); break;
-                case TEXT: DoText(t.page); break;
-                case OCR: DoOcr(); break;
-                case GOTO: DoGoTo(); break;
-                case OUTLINE: DoOutline(); break;
-                case SEARCH: DoSearch(); break;
-                case COPY: DoCopy(); break;
-                case SIZES: DoSizes(50); break;
+            busyPage = -1;
+            try {
+                switch (t.kind) {
+                    case PRINTSTART: StartPrint(); break;
+                    case PRINT: DoPrint(); break;
+                    case OPEN: DoOpen(); break;
+                    case RENDER: DoRender(t.want); break;
+                    case TEXT: DoText(t.page); break;
+                    case OCR: DoOcr(); break;
+                    case GOTO: DoGoTo(); break;
+                    case OUTLINE: DoOutline(); break;
+                    case SEARCH: DoSearch(); break;
+                    case COPY: DoCopy(); break;
+                    case SIZES: DoSizes(50); break;
+                }
+            } catch (const Lost& lost) {
+                Recover(t, lost);
             }
         }
     }
 
+    // ---- the sandbox ----
+
+    // Sends a request and waits for the reply. Ends the sandbox and throws Lost if that takes more than limit
+    // milliseconds, or soon after the request is no longer wanted. look is called at least every step milliseconds.
+    std::vector<unsigned char> Ask(Op op, const Writer& w, double limit = kPatienceMs, const std::function<bool()>& unwanted = {},
+                                   double step = 10000, const std::function<void(double)>& look = {}) {
+        double since = -1;
+        return pdf.Call(op, w, [&](double t) -> double {
+            if (since < 0 && unwanted && unwanted()) {
+                since = t;
+                pdf.Cancel();
+            }
+            double left = (since < 0 ? limit : (std::min)(limit, since + kUnwantedMs)) - t;
+            if (left < 0) return -1;
+            if (look && since < 0) look(t);
+            return (std::min)(left, step);
+        }, wake);
+    }
+
+    std::function<bool()> Replaced() {
+        return [this] {
+            std::lock_guard<std::mutex> lk(m);
+            return openPending;
+        };
+    }
+
+    // A reply that no honest sandbox sends. Whatever is in there now is not to be used any longer.
+    [[noreturn]] void Distrust() {
+        pdf.Kill();
+        throw Lost{Lost::CRASHED, ERROR_INVALID_DATA};
+    }
+
+    static OpenResult Reason(const Lost& l) {
+        return l.why == Lost::NOSANDBOX ? OPEN_NOSANDBOX : l.why == Lost::NOENGINE ? OPEN_NOENGINE : l.why == Lost::SLOW ? OPEN_SLOW : OPEN_CRASHED;
+    }
+
+    void Fail(const Lost& l) {
+        open = false;
+        std::lock_guard<std::mutex> lk(m);
+        if (openPending) return;
+        lastError = l.code;
+        sizes.clear();
+        sizesKnown = 0;
+        wants.clear();
+        textWants.clear();
+        bitmaps.clear();
+        texts.clear();
+        links.clear();
+        gotoTarget.reset();
+        outlineWanted = copying = false;
+        query.clear();
+        ResetSearch();
+        ocrQueue.clear();
+        ocrBatch++;
+        ocrTotal = 0;
+        Post(WM_ENG_OPENED, Reason(l));
+    }
+
+    // The sandbox is gone. After a crash the document is closed, as it may have been an attack. If a page just took
+    // too long, the rest of the document stays usable in a new sandbox.
+    void Recover(const Task& t, const Lost& lost) {
+        if (print) EndPrint(PRINT_FAILED);
+        bool replaced, wanted = t.kind != RENDER || StillWanted(t.want);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            replaced = openPending;
+        }
+        if (replaced) { open = false; return; }
+        if (t.kind == OPEN || lost.why != Lost::SLOW) { Fail(lost); return; }
+        if (!open) return;
+        try {
+            size_t n;
+            {
+                std::lock_guard<std::mutex> lk(m);
+                n = sizes.size();
+            }
+            std::vector<PageSize> first;
+            int count = 0;
+            if (Load(openPath, openPassword, count, first) != OPEN_OK || size_t(count) != n) throw Lost{Lost::CRASHED};
+        } catch (const Lost& again) {
+            Fail(again);
+            return;
+        }
+        bool tell = false;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            if (t.kind == OUTLINE) outlineWanted = false;
+            if (t.kind == SIZES) sizesKnown = int(sizes.size());
+            if (busyPage >= 0 && wanted) {
+                if (t.kind == RENDER && t.want.prefetch) slow.insert(busyPage);
+                else tell = bad.insert(busyPage).second;
+            }
+        }
+        if (tell) Post(WM_ENG_BADPAGE, busyPage);
+    }
+
     // ---- document ----
 
-    static int ReadBlock(void* param, unsigned long pos, unsigned char* buf, unsigned long size) {
-        OVERLAPPED o{};
-        o.Offset = pos;
-        DWORD got = 0;
-        return ReadFile(HANDLE(param), buf, size, &got, &o) && got == size;
-    }
-
-    void ClosePage(FPDF_PAGE p) {
-        if (form) FORM_OnBeforeClosePage(p, form);
-        FPDF_ClosePage(p);
-    }
-
-    // PDFium requires these callbacks to exist, but nothing here is interactive.
-    void OpenForm() {
-        if (FPDF_GetFormType(doc) == FORMTYPE_NONE) return;
-        formInfo = {};
-        formInfo.version = 1;
-        formInfo.FFI_Invalidate = [](FPDF_FORMFILLINFO*, FPDF_PAGE, double, double, double, double) {};
-        formInfo.FFI_SetCursor = [](FPDF_FORMFILLINFO*, int) {};
-        formInfo.FFI_SetTimer = [](FPDF_FORMFILLINFO*, int, TimerCallback) { return 0; };
-        formInfo.FFI_KillTimer = [](FPDF_FORMFILLINFO*, int) {};
-        formInfo.FFI_GetLocalTime = [](FPDF_FORMFILLINFO*) { return FPDF_SYSTEMTIME{}; };
-        formInfo.FFI_GetPage = [](FPDF_FORMFILLINFO*, FPDF_DOCUMENT, int) -> FPDF_PAGE { return nullptr; };
-        formInfo.FFI_GetCurrentPage = [](FPDF_FORMFILLINFO*, FPDF_DOCUMENT) -> FPDF_PAGE { return nullptr; };
-        formInfo.FFI_GetRotation = [](FPDF_FORMFILLINFO*, FPDF_PAGE) { return 0; };
-        formInfo.FFI_ExecuteNamedAction = [](FPDF_FORMFILLINFO*, FPDF_BYTESTRING) {};
-        form = FPDFDOC_InitFormFillEnvironment(doc, &formInfo);
-        if (form) FPDF_SetFormFieldHighlightAlpha(form, 0);
-    }
-
-    void CloseDoc() {
-        for (auto& p : pages) ClosePage(p.second);
-        pages.clear();
-        if (form) FPDFDOC_ExitFormFillEnvironment(form);
-        form = nullptr;
-        if (doc) FPDF_CloseDocument(doc);
-        doc = nullptr;
-        memory.reset();
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-        file = INVALID_HANDLE_VALUE;
-    }
-
-    OpenResult Load(const std::wstring& p, const std::string& pw) {
-        file = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-        LARGE_INTEGER size{};
-        if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &size)) return OPEN_NOTFOUND;
-        if (size.QuadPart == 0 || size.QuadPart > MAXDWORD) return OPEN_BAD;
-        const char* pass = pw.empty() ? nullptr : pw.c_str();
-        if (size.QuadPart <= kLoadToMemory) {
-            memory = std::make_shared<std::vector<unsigned char>>(size_t(size.QuadPart));
-            if (!ReadBlock(file, 0, memory->data(), DWORD(size.QuadPart))) return OPEN_NOTFOUND;
+    OpenResult Load(const std::wstring& p, const std::string& pw, int& count, std::vector<PageSize>& first) {
+        HANDLE file = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return OPEN_NOTFOUND;
+        Writer w;
+        try {
+            w.Put(pdf.Give(file, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE));
+        } catch (...) {
             CloseHandle(file);
-            file = INVALID_HANDLE_VALUE;
-            doc = FPDF_LoadMemDocument64(memory->data(), memory->size(), pass);
-        } else {
-            access.m_FileLen = DWORD(size.QuadPart);
-            access.m_GetBlock = ReadBlock;
-            access.m_Param = file;
-            doc = FPDF_LoadCustomDocument(&access, pass);
+            throw;
         }
-        if (!doc) return FPDF_GetLastError() == FPDF_ERR_PASSWORD ? OPEN_PASSWORD : OPEN_BAD;
-        return FPDF_GetPageCount(doc) > 0 ? OPEN_OK : OPEN_BAD;
-    }
-
-    PageSize ReadSize(int i, PageSize fallback) {
-        FS_SIZEF s{};
-        if (!FPDF_GetPageSizeByIndexF(doc, i, &s) || !(s.width > 0) || !(s.height > 0)) return fallback;
-        return {(std::max)(s.width, 1.f), (std::max)(s.height, 1.f)};
+        CloseHandle(file);
+        std::wstring bytes;
+        for (unsigned char c : pw) bytes += wchar_t(c);
+        w.Text(bytes);
+        auto reply = Ask(Op::Open, w, kPatienceMs, Replaced());
+        Reader in(reply);
+        int r = in.Get<int>();
+        count = in.Get<int>();
+        if (!in.ok || r < OPEN_OK || r > OPEN_BAD) Distrust();
+        if (r != OPEN_OK) return OpenResult(r);
+        if (count < 1 || count > kMaxPages || !ReadSizes(in, count, first) || first.empty()) Distrust();
+        return OPEN_OK;
     }
 
     void DoOpen() {
@@ -305,77 +342,61 @@ struct Engine::Impl {
             std::lock_guard<std::mutex> lk(m);
             p = path;
             pw = password;
-            openedPassword = pw;
             openPending = false;
+            bad.clear();
+            slow.clear();
         }
-        CloseDoc();
-        OpenResult r = Load(p, pw);
-        if (r != OPEN_OK) CloseDoc();
-        else OpenForm();
+        open = false;
+        int count = 0;
+        std::vector<PageSize> first;
+        OpenResult r = Load(p, pw, count, first);
         {
             std::lock_guard<std::mutex> lk(m);
             sizes.clear();
             sizesKnown = 0;
-            // Assume all pages look like the first; DoSizes corrects that, so long documents open at once.
-            if (doc) sizes.assign(FPDF_GetPageCount(doc), ReadSize(0, {612, 792}));
+            if (r == OPEN_OK) {
+                // Assume all pages look like the first; DoSizes corrects that, so long documents open at once.
+                sizes.assign(count, first[0]);
+                std::copy(first.begin(), first.end(), sizes.begin());
+                sizesKnown = int(first.size());
+                open = true;
+                openPath = p;
+                openPassword = pw;
+            }
         }
-        if (doc) DoSizes(8, false);
         Post(WM_ENG_OPENED, r);
     }
 
-    void DoSizes(double budgetMs, bool notify = true) {
-        double end = NowMs() + budgetMs;
-        unsigned e = epoch;
+    std::vector<PageSize> AskSizes(Op op, int first, int count, double ms, const std::function<bool()>& unwanted = {}) {
+        Writer w;
+        w.Put(first);
+        w.Put(count);
+        w.Put(ms);
+        auto reply = Ask(op, w, kPatienceMs, unwanted);
+        Reader in(reply);
         std::vector<PageSize> found;
-        int first = sizesKnown, n;
-        PageSize assumed;
+        if (!ReadSizes(in, count, found) || found.empty()) Distrust();
+        return found;
+    }
+
+    void DoSizes(double budgetMs) {
+        unsigned e = epoch;
+        int n;
         {
             std::lock_guard<std::mutex> lk(m);
             n = int(sizes.size());
-            assumed = sizes[0];
         }
-        while (first + int(found.size()) < n) {
-            found.push_back(ReadSize(first + int(found.size()), assumed));
-            if (NowMs() > end || (notify && epoch != e)) break;
-        }
+        auto found = AskSizes(Op::Sizes, sizesKnown, n - sizesKnown, budgetMs, [&] { return epoch != e; });
         bool changed = false;
         std::lock_guard<std::mutex> lk(m);
         for (auto& s : found) {
             PageSize& old = sizes[sizesKnown++];
             if (old.w != s.w || old.h != s.h) { old = s; changed = true; }
         }
-        if (changed && notify) Post(WM_ENG_SIZES);
-    }
-
-    FPDF_PAGE Page(int i) {
-        for (auto it = pages.begin(); it != pages.end(); ++it)
-            if (it->first == i) {
-                pages.splice(pages.begin(), pages, it);
-                return pages.front().second;
-            }
-        FPDF_PAGE p = FPDF_LoadPage(doc, i);
-        if (!p) return nullptr;
-        if (form) FORM_OnAfterLoadPage(p, form);
-        pages.emplace_front(i, p);
-        if (pages.size() > kMaxOpenPages) {
-            ClosePage(pages.back().second);
-            pages.pop_back();
-        }
-        return p;
+        if (changed) Post(WM_ENG_SIZES);
     }
 
     // ---- rendering ----
-
-    struct Pause : IFSDK_PAUSE {
-        Impl* impl;
-        unsigned seen;
-        double until;
-    };
-
-    static FPDF_BOOL NeedPause(IFSDK_PAUSE* p) {
-        auto* s = static_cast<Pause*>(p);
-        return s->impl->epoch != s->seen || NowMs() > s->until;
-    }
 
     bool StillWanted(const Want& t) {
         std::lock_guard<std::mutex> lk(m);
@@ -384,6 +405,41 @@ struct Engine::Impl {
             if (w.page == t.page && w.detail == t.detail && w.w == t.w && w.h == t.h && w.rotation == t.rotation &&
                 w.dark == t.dark && Covers(t.area, w.need)) return true;
         return false;
+    }
+
+    // A bitmap in memory that can be shared with the sandbox. Null if there isn't enough.
+    static std::shared_ptr<PageBitmap> NewBitmap(const Want& t, HANDLE& section) {
+        auto bmp = std::make_shared<PageBitmap>();
+        bmp->w = t.w;
+        bmp->h = t.h;
+        bmp->area = t.area;
+        bmp->rotation = t.rotation;
+        bmp->dark = t.dark;
+        int w = t.area.right - t.area.left, h = t.area.bottom - t.area.top;
+        ULONGLONG bytes = ULONGLONG(w) * h * 4;
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, DWORD(bytes >> 32), DWORD(bytes), nullptr);
+        if (!section) return bmp;
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+        bmp->hbm = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bmp->bits, section, 0);
+        if (!bmp->hbm) {
+            CloseHandle(section);
+            section = nullptr;
+        }
+        return bmp;
+    }
+
+    // Has the sandbox draw on a bitmap. False if it was told to stop.
+    bool Draw(Op op, const Want& t, bool special, HANDLE section, double limit, const std::function<bool()>& unwanted,
+              double step = 10000, const std::function<void(double)>& look = {}) {
+        Writer w;
+        w.Put(pdf.Give(section, SECTION_MAP_WRITE | SECTION_MAP_READ));
+        for (int v : {t.page, t.w, t.h}) w.Put(v);
+        w.Put(t.area);
+        w.Put(t.rotation);
+        w.Put(int(special));
+        auto reply = Ask(op, w, limit, unwanted, step, look);
+        return Reader(reply).Get<int>() != 0;
     }
 
     // An older, complete picture at another zoom is better than half a page, so never replace one.
@@ -399,101 +455,32 @@ struct Engine::Impl {
         Post(WM_ENG_RENDERED, t.page);
     }
 
-    // Turns light colors dark and the other way round, keeping their hue. Pictures stay as they are,
-    // unless they make up most of the page: then it is a scan.
-    void Darken(const Want& t, FPDF_PAGE page, unsigned char* bits, int w, int h) {
-        std::vector<RECT> keep;
-        double covered = 0;
-        int n = FPDFPage_CountObjects(page);
-        for (int i = 0; i < n && keep.size() < 500; i++) {
-            FPDF_PAGEOBJECT o = FPDFPage_GetObject(page, i);
-            float l, b, r, top;
-            if (FPDFPageObj_GetType(o) != FPDF_PAGEOBJ_IMAGE || !FPDFPageObj_GetBounds(o, &l, &b, &r, &top)) continue;
-            int x0, y0, x1, y1;
-            FPDF_PageToDevice(page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, l, top, &x0, &y0);
-            FPDF_PageToDevice(page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, r, b, &x1, &y1);
-            RECT c{(std::min)(x0, x1), (std::min)(y0, y1), (std::max)(x0, x1), (std::max)(y0, y1)};
-            covered += double(c.right - c.left) * (c.bottom - c.top);
-            keep.push_back(c);
-        }
-        if (covered > 0.6 * t.w * t.h) keep.clear();
-        std::vector<char> skip(w);
-        for (int y = 0; y < h; y++) {
-            bool any = false;
-            for (auto& c : keep)
-                if (y >= c.top && y < c.bottom && c.left < w && c.right > 0) {
-                    if (!any) std::fill(skip.begin(), skip.end(), char(0));
-                    any = true;
-                    std::fill(skip.begin() + (std::max)(0L, c.left), skip.begin() + (std::max)(0L, (std::min)(LONG(w), c.right)), char(1));
-                }
-            unsigned char* p = bits + size_t(y) * w * 4;
-            int x = 0;
-            if (!any) {  // four pixels at a time
-                const __m128i zero = _mm_setzero_si128(), low = _mm_set1_epi32(0xFF), full = _mm_set1_epi16(255);
-                const __m128i gain = _mm_set1_epi16(kDarkGain), paper = _mm_set1_epi16(kDarkPaper);
-                for (; x + 4 <= w; x += 4, p += 16) {
-                    __m128i c = _mm_loadu_si128(reinterpret_cast<__m128i*>(p));
-                    __m128i g = _mm_srli_epi32(c, 8), r = _mm_srli_epi32(c, 16);
-                    __m128i hi = _mm_and_si128(_mm_max_epu8(c, _mm_max_epu8(g, r)), low), lo = _mm_and_si128(_mm_min_epu8(c, _mm_min_epu8(g, r)), low);
-                    __m128i sum = _mm_add_epi32(hi, lo);
-                    sum = _mm_or_si128(sum, _mm_slli_epi32(sum, 16));
-                    auto turn = [&](__m128i v, __m128i k) {
-                        v = _mm_add_epi16(v, _mm_sub_epi16(full, k));
-                        return _mm_add_epi16(_mm_srli_epi16(_mm_mullo_epi16(v, gain), 8), paper);
-                    };
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packus_epi16(turn(_mm_unpacklo_epi8(c, zero), _mm_unpacklo_epi32(sum, sum)),
-                                                                                      turn(_mm_unpackhi_epi8(c, zero), _mm_unpackhi_epi32(sum, sum))));
-                }
-            }
-            for (; x < w; x++, p += 4) {
-                if (any && skip[x]) continue;
-                int shift = 255 - (std::max)({p[0], p[1], p[2]}) - (std::min)({p[0], p[1], p[2]});
-                for (int k = 0; k < 3; k++) p[k] = (unsigned char)(((p[k] + shift) * kDarkGain >> 8) + kDarkPaper);
-            }
-        }
-    }
-
     void DoRender(const Want& t) {
-        auto bmp = std::make_shared<PageBitmap>();
-        bmp->w = t.w;
-        bmp->h = t.h;
-        bmp->area = t.area;
-        bmp->rotation = t.rotation;
-        bmp->dark = t.dark;
-        int w = t.area.right - t.area.left, h = t.area.bottom - t.area.top;
-        BITMAPINFO bi{};
-        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
-        bmp->hbm = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bmp->bits, nullptr, 0);
-        if (bmp->hbm) {
-            FPDF_BITMAP fb = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRx, bmp->bits, w * 4);
-            FPDFBitmap_FillRect(fb, 0, 0, w, h, 0xFFFFFFFF);
-            bool done = true;
-            if (FPDF_PAGE page = Page(t.page)) {
-                Pause pause{};
-                pause.version = 1;
-                pause.NeedToPauseNow = NeedPause;
-                pause.impl = this;
-                pause.seen = epoch;
-                pause.until = NowMs() + kProgressMs;
-                int s = FPDF_RenderPageBitmap_Start(fb, page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, FPDF_ANNOT, &pause);
-                while (s == FPDF_RENDER_TOBECONTINUED) {
-                    pause.seen = epoch;
-                    if (!StillWanted(t)) { done = false; break; }
-                    if (NowMs() > pause.until) {
-                        ShowPartial(t, bmp);
-                        pause.until = NowMs() + kProgressMs;
-                    }
-                    s = FPDF_RenderPage_Continue(page, &pause);
-                }
-                FPDF_RenderPage_Close(page);
-                if (done && form) FPDF_FFLDraw(form, fb, page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, FPDF_ANNOT);
-                if (done && t.dark) Darken(t, page, static_cast<unsigned char*>(bmp->bits), w, h);
-            }
-            FPDFBitmap_Destroy(fb);
-            if (!done) {
+        busyPage = t.page;
+        HANDLE section;
+        auto bmp = NewBitmap(t, section);
+        if (section) {
+            bool done;
+            auto drop = [&] {
                 std::lock_guard<std::mutex> lk(m);
                 auto it = bitmaps.find({t.page, t.detail});
                 if (it != bitmaps.end() && it->second == bmp) bitmaps.erase(it);
+            };
+            try {
+                double shown = 0;
+                done = Draw(Op::Render, t, t.dark, section, t.prefetch ? kPrefetchMs : kPatienceMs, [&] { return !StillWanted(t); }, kProgressMs, [&](double ms) {
+                    if (ms - shown < kProgressMs) return;
+                    shown = ms;
+                    ShowPartial(t, bmp);
+                });
+            } catch (...) {
+                CloseHandle(section);
+                drop();
+                throw;
+            }
+            CloseHandle(section);
+            if (!done) {
+                drop();
                 return;
             }
         }
@@ -528,166 +515,52 @@ struct Engine::Impl {
 
     // ---- text ----
 
-    // keep: leave the page open for rendering. Passes over the whole document don't, as that would
-    // push out the pages being looked at.
+    // keep: leave the page open for rendering. Passes over the whole document don't.
     std::shared_ptr<TextLayer> ExtractText(int i, bool keep) {
         auto layer = std::make_shared<TextLayer>();
-        bool open = keep || std::any_of(pages.begin(), pages.end(), [&](auto& p) { return p.first == i; });
-        FPDF_PAGE page = open ? Page(i) : FPDF_LoadPage(doc, i);
-        if (!page) return layer;
-        if (FPDF_TEXTPAGE tp = FPDFText_LoadPage(page)) {
-            ReadGlyphs(page, tp, *layer);
-            FPDFText_ClosePage(tp);
+        busyPage = i;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            if (bad.count(i)) return layer;
         }
-        if (!open) FPDF_ClosePage(page);
+        Writer w;
+        w.Put(i);
+        w.Put(int(keep));
+        auto reply = Ask(Op::Text, w, kPatienceMs, Replaced());
+        Reader in(reply);
+        if (!ReadText(in, *layer)) Distrust();
         return layer;
-    }
-
-    static void ReadGlyphs(FPDF_PAGE page, FPDF_TEXTPAGE tp, TextLayer& layer) {
-
-        // PDFium converts coordinates to whole pixels only, so derive the exact transform at 64x scale.
-        const double S = 64, U = 1000;
-        int W = int(FPDF_GetPageWidthF(page) * S), H = int(FPDF_GetPageHeightF(page) * S);
-        int x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-        FPDF_PageToDevice(page, 0, 0, W, H, 0, 0, 0, &x0, &y0);
-        FPDF_PageToDevice(page, 0, 0, W, H, 0, U, 0, &x1, &y1);
-        FPDF_PageToDevice(page, 0, 0, W, H, 0, 0, U, &x2, &y2);
-        double a = (x1 - x0) / U / S, b = (y1 - y0) / U / S, c = (x2 - x0) / U / S, e = (y2 - y0) / U / S;
-
-        int n = (std::max)(0, FPDFText_CountChars(tp));
-        layer.glyphs.reserve(n);
-        for (int k = 0; k < n; k++) {
-            Glyph g{char32_t(FPDFText_GetUnicode(tp, k)), 0, 0, 0, 0};
-            FS_RECTF r{};
-            if (FPDFText_IsGenerated(tp, k) != 1 && FPDFText_GetLooseCharBox(tp, k, &r)) {
-                double ax = x0 / S + a * r.left + c * r.top, ay = y0 / S + b * r.left + e * r.top;
-                double bx = x0 / S + a * r.right + c * r.bottom, by = y0 / S + b * r.right + e * r.bottom;
-                g.l = float((std::min)(ax, bx));
-                g.r = float((std::max)(ax, bx));
-                g.t = float((std::min)(ay, by));
-                g.b = float((std::max)(ay, by));
-            }
-            layer.glyphs.push_back(g);
-        }
     }
 
     // ---- links and contents ----
 
-    Target ReadDest(FPDF_DEST dest) {
-        Target t;
-        if (!dest) return t;
-        t.page = FPDFDest_GetDestPageIndex(doc, dest);
-        FPDF_BOOL hx = 0, hy = 0, hz = 0;
-        FS_FLOAT x = 0, y = 0, z = 0;
-        if (FPDFDest_GetLocationInPage(dest, &hx, &hy, &hz, &x, &y, &z) && hy) {
-            t.hasPos = true;
-            t.x = hx ? x : 0;
-            t.y = y;
-            return t;
-        }
-        unsigned long n = 0;
-        FS_FLOAT p[4] = {};
-        unsigned long view = FPDFDest_GetView(dest, &n, p);
-        if ((view == PDFDEST_VIEW_FITH || view == PDFDEST_VIEW_FITBH) && n >= 1) { t.hasPos = true; t.y = p[0]; }
-        if (view == PDFDEST_VIEW_FITR && n >= 4) { t.hasPos = true; t.x = p[0]; t.y = p[3]; }
-        return t;
-    }
-
-    // Only places in this document and web addresses; PDFs can also ask to start programs or open files.
-    // budget: characters that may still be read.
-    void ReadAction(FPDF_ACTION action, Target& to, std::wstring& url, size_t& budget) {
-        unsigned long type = action ? FPDFAction_GetType(action) : 0;
-        if (type == PDFACTION_GOTO) to = ReadDest(FPDFAction_GetDest(doc, action));
-        if (type == PDFACTION_URI) {
-            size_t n = FPDFAction_GetURIPath(doc, action, nullptr, 0);
-            if (!n || n > kMaxUrl || n > budget) return;
-            budget -= n;
-            std::string s(n, '\0');
-            FPDFAction_GetURIPath(doc, action, s.data(), (unsigned long)s.size());
-            s.resize(strlen(s.c_str()));
-            url.resize(s.size());
-            url.resize(MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), url.data(), int(url.size())));
-        }
-    }
-
-    // The box of a page rectangle as displayed, in points.
-    static Glyph ToBox(FPDF_PAGE page, double l, double t, double r, double b) {
-        const double S = 64;
-        int W = int(FPDF_GetPageWidthF(page) * S), H = int(FPDF_GetPageHeightF(page) * S), x0, y0, x1, y1;
-        FPDF_PageToDevice(page, 0, 0, W, H, 0, l, t, &x0, &y0);
-        FPDF_PageToDevice(page, 0, 0, W, H, 0, r, b, &x1, &y1);
-        return {0, float((std::min)(x0, x1) / S), float((std::min)(y0, y1) / S), float((std::max)(x0, x1) / S), float((std::max)(y0, y1) / S)};
-    }
-
-    std::shared_ptr<std::vector<Link>> ReadLinks(int index) {
+    std::shared_ptr<std::vector<Link>> AskLinks(int i) {
         auto out = std::make_shared<std::vector<Link>>();
-        FPDF_PAGE page = Page(index);
-        if (!page) return out;
-        int pos = 0;
-        size_t budget = kMaxLinkText;
-        FPDF_LINK link;
-        while (out->size() < kMaxLinks && FPDFLink_Enumerate(page, &pos, &link)) {
-            Link k;
-            FS_RECTF r{};
-            if (!FPDFLink_GetAnnotRect(link, &r)) continue;
-            k.to = ReadDest(FPDFLink_GetDest(doc, link));
-            if (k.to.page < 0) ReadAction(FPDFLink_GetAction(link), k.to, k.url, budget);
-            k.box = ToBox(page, r.left, r.top, r.right, r.bottom);
-            if (k.to.page >= 0 || !k.url.empty()) out->push_back(k);
+        int n;
+        busyPage = i;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            if (bad.count(i)) return out;
+            n = int(sizes.size());
         }
-        // Addresses that are merely written in the text.
-        if (FPDF_TEXTPAGE tp = FPDFText_LoadPage(page)) {
-            if (FPDF_PAGELINK web = FPDFLink_LoadWebLinks(tp)) {
-                int n = FPDFLink_CountWebLinks(web);
-                for (int i = 0; i < n && out->size() < kMaxLinks; i++) {
-                    Link k;
-                    int len = FPDFLink_GetURL(web, i, nullptr, 0);
-                    if (len <= 1 || size_t(len) > kMaxUrl) continue;
-                    k.url.resize(len);
-                    FPDFLink_GetURL(web, i, reinterpret_cast<unsigned short*>(k.url.data()), len);
-                    k.url.resize(wcslen(k.url.c_str()));
-                    for (int j = 0, m2 = FPDFLink_CountRects(web, i); j < m2 && out->size() < kMaxLinks && budget >= k.url.size(); j++) {
-                        double l, t, r, b;
-                        if (!FPDFLink_GetRect(web, i, j, &l, &t, &r, &b)) continue;
-                        k.box = ToBox(page, l, t, r, b);
-                        budget -= k.url.size();
-                        out->push_back(k);
-                    }
-                }
-                FPDFLink_CloseWebLinks(web);
-            }
-            FPDFText_ClosePage(tp);
-        }
+        Writer w;
+        w.Put(i);
+        auto reply = Ask(Op::Links, w, kPatienceMs, Replaced());
+        Reader in(reply);
+        if (!ReadLinks(in, n, *out)) Distrust();
         return out;
     }
 
     void DoOutline() {
         std::vector<OutlineItem> items;
-        // Limits, as a damaged file can link its entries in a circle.
-        size_t budget = kMaxOutlineText;
-        bool full = false;
-        double end = NowMs() + kMaxOutlineMs;
-        auto stop = [&] {
-            if (full || items.size() >= kMaxOutlineItems || NowMs() > end) return true;
+        int n;
+        {
             std::lock_guard<std::mutex> lk(m);
-            return openPending;
-        };
-        auto walk = [&](auto& self, FPDF_BOOKMARK parent, int level) -> void {
-            for (auto b = FPDFBookmark_GetFirstChild(doc, parent); b && !stop(); b = FPDFBookmark_GetNextSibling(doc, b)) {
-                OutlineItem it;
-                it.level = level;
-                it.title.resize(FPDFBookmark_GetTitle(b, nullptr, 0) / 2);
-                if (it.title.size() > budget) { full = true; return; }
-                budget -= it.title.size();
-                if (!it.title.empty()) FPDFBookmark_GetTitle(b, it.title.data(), (unsigned long)(it.title.size() * 2));
-                it.title = std::wstring(it.title.c_str(), wcsnlen(it.title.c_str(), kMaxTitle));
-                it.to = ReadDest(FPDFBookmark_GetDest(doc, b));
-                if (it.to.page < 0) ReadAction(FPDFBookmark_GetAction(b), it.to, it.url, budget);
-                items.push_back(std::move(it));
-                if (level < 30) self(self, b, level + 1);
-            }
-        };
-        walk(walk, nullptr, 0);
+            n = int(sizes.size());
+        }
+        auto reply = Ask(Op::Outline, {}, kPatienceMs, Replaced());
+        Reader in(reply);
+        if (!ReadOutline(in, n, items)) Distrust();
         {
             std::lock_guard<std::mutex> lk(m);
             outlineWanted = false;
@@ -699,25 +572,35 @@ struct Engine::Impl {
 
     void DoGoTo() {
         Target t;
+        PageSize size;
+        bool known;
         {
             std::lock_guard<std::mutex> lk(m);
             t = *gotoTarget;
             gotoTarget.reset();
             if (t.page < 0 || t.page >= int(sizes.size())) return;
+            size = sizes[t.page];
+            known = t.hasPos && !bad.count(t.page);
         }
         int x = 0, y = 0;
-        FPDF_PAGE page = t.hasPos ? Page(t.page) : nullptr;
-        if (page) {
-            Glyph g = ToBox(page, t.x, t.y, t.x, t.y);
-            x = (std::max)(0, int(g.l));
-            y = (std::max)(0, (std::min)(int(g.t), int(FPDF_GetPageHeightF(page))));
+        if (known) {
+            busyPage = t.page;
+            Writer w;
+            w.Put(t.page);
+            w.Put(t.x);
+            w.Put(t.y);
+            auto reply = Ask(Op::Place, w, kPatienceMs, Replaced());
+            Reader in(reply);
+            float l = in.Get<float>(), top = in.Get<float>();
+            if (std::isfinite(l)) x = int((std::max)(0.f, (std::min)(l, size.w)));
+            if (std::isfinite(top)) y = int((std::max)(0.f, (std::min)(top, size.h)));
         }
         Post(WM_ENG_GOTO, t.page, LPARAM(x) << 32 | LPARAM(y));
     }
 
     void DoText(int page) {
         auto layer = ExtractText(page, true);
-        auto found = ReadLinks(page);
+        auto found = AskLinks(page);
         {
             std::lock_guard<std::mutex> lk(m);
             if (openPending) return;
@@ -771,11 +654,14 @@ struct Engine::Impl {
             }
             std::lock_guard<std::mutex> lk(m);
             if (openPending || searchId != id) return;
-            folded[page] = text;
+            if (!folded.count(page) && foldedSize + text->size() <= kMaxKept) {
+                folded[page] = text;
+                foldedSize += text->size();
+            }
             matchCount += int(found.size());
             bool news = !found.empty();
             if (news) matches[page] = std::move(found);
-            searched++;
+            searched = matchCount < kMaxMatches ? searched + 1 : int(sizes.size());
             if ((news || !Searching()) && !foundPosted.exchange(true)) Post(WM_ENG_FOUND);
         } while (NowMs() < end);
     }
@@ -824,7 +710,7 @@ struct Engine::Impl {
         // The user may have copied something else, or opened another file, in the meantime.
         if (!copying || copyPage != page || !(copyFrom == from) || !(copyTo == to)) return;
         copyText += s;
-        if (++copyPage > to.page) {
+        if (++copyPage > to.page || copyText.size() > kMaxKept) {
             copying = false;
             Post(WM_ENG_COPIED, 0, LPARAM(new std::wstring(std::move(copyText))));
             copyText.clear();
@@ -833,45 +719,25 @@ struct Engine::Impl {
 
     // ---- printing ----
 
-    // Prints from a second copy of the document: annotations are flattened into it, and the user is free
-    // to open something else meanwhile.
+    // The sandbox keeps a second copy of the document for this, so the user is free to open something else meanwhile.
     struct Printing {
         PrintJob job;
-        std::shared_ptr<std::vector<unsigned char>> memory;
-        HANDLE file = INVALID_HANDLE_VALUE;
-        FPDF_FILEACCESS access{};
-        FPDF_DOCUMENT doc = nullptr;
         std::vector<int> sides;  // which group of pages goes on each side; -1: blank
         size_t next = 0;
-
-        ~Printing() {
-            if (doc) FPDF_CloseDocument(doc);
-            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-            if (job.dc) DeleteDC(job.dc);
-        }
+        ~Printing() { if (job.dc) DeleteDC(job.dc); }
     };
     std::unique_ptr<Printing> print;
 
     void StartPrint() {
         print = std::make_unique<Printing>();
-        std::string pw;
         {
             std::lock_guard<std::mutex> lk(m);
             print->job = std::move(*newPrint);
             newPrint.reset();
             printing = true;
-            pw = openedPassword;
         }
-        const char* pass = pw.empty() ? nullptr : pw.c_str();
-        if (memory) {
-            print->memory = memory;
-            print->doc = FPDF_LoadMemDocument64(memory->data(), memory->size(), pass);
-        } else if (doc && DuplicateHandle(GetCurrentProcess(), file, GetCurrentProcess(), &print->file, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-            print->access = access;
-            print->access.m_Param = print->file;
-            print->doc = FPDF_LoadCustomDocument(&print->access, pass);
-        }
-        if (!print->doc) { EndPrint(PRINT_FAILED); return; }
+        auto reply = open ? Ask(Op::PrintOpen, {}) : std::vector<unsigned char>();
+        if (!Reader(reply).Get<int>()) { EndPrint(PRINT_FAILED); return; }
 
         PrintJob& j = print->job;
         int n = int((j.pages.size() + j.perSheet - 1) / j.perSheet);
@@ -898,8 +764,11 @@ struct Engine::Impl {
         }
         PostPrint(s);
         print.reset();
-        std::lock_guard<std::mutex> lk(m);
-        printing = false;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            printing = false;
+        }
+        if (pdf.Running()) Ask(Op::PrintClose, {});
     }
 
     // Prints one side per call, so the window stays usable.
@@ -914,11 +783,7 @@ struct Engine::Impl {
             ok = StartPage(dc) > 0 && EndPage(dc) > 0;
         } else {
             size_t first = size_t(group) * j.perSheet, last = (std::min)(j.pages.size(), first + j.perSheet);
-            auto sizeOf = [&](int page) {
-                FS_SIZEF s{};
-                if (!FPDF_GetPageSizeByIndexF(print->doc, page, &s) || !(s.width > 0) || !(s.height > 0)) s = {612, 792};
-                return PageSize{s.width, s.height};
-            };
+            auto sizeOf = [&](int page) { return AskSizes(Op::PrintSizes, page, 1, 0)[0]; };
             // All measures in points, except where a name says px.
             auto area = [&](int px, int dpi) { return GetDeviceCaps(dc, px) * 72.0 / GetDeviceCaps(dc, dpi); };
             DEVMODEW* dm = j.Mode();
@@ -935,7 +800,7 @@ struct Engine::Impl {
             double cw = (w - gap * (plan.cols - 1)) / plan.cols, ch = (h - gap * (plan.rows - 1)) / plan.rows;
 
             ok = StartPage(dc) > 0;
-            for (size_t i = first; ok && i < last; i++) {
+            for (size_t i = first; ok && i < last && !printCancel; i++) {
                 PageSize s = sizeOf(j.pages[i]);
                 int col = int(i - first) % plan.cols, row = int(i - first) / plan.cols;
                 double scale = (std::min)(cw / s.w, ch / s.h);
@@ -949,11 +814,12 @@ struct Engine::Impl {
                         y = (GetDeviceCaps(dc, PHYSICALHEIGHT) / ky - s.h) / 2 - GetDeviceCaps(dc, PHYSICALOFFSETY) / ky;
                     }
                 }
-                PrintPage(dc, j.pages[i], int(std::lround(x * kx)), int(std::lround(y * ky)), int(std::lround(s.w * scale * kx)),
-                          int(std::lround(s.h * scale * ky)), j.gray);
+                ok = PrintPage(dc, j.pages[i], int(std::lround(x * kx)), int(std::lround(y * ky)), int(std::lround(s.w * scale * kx)),
+                               int(std::lround(s.h * scale * ky)), j.gray);
             }
             ok = ok && EndPage(dc) > 0;
         }
+        if (printCancel) { EndPrint(PRINT_CANCELLED); return; }
         if (!ok) {
             EndPrint(GetLastError() == ERROR_PRINT_CANCELLED ? PRINT_CANCELLED : PRINT_FAILED);
             return;
@@ -962,21 +828,57 @@ struct Engine::Impl {
         PostPrint(PRINT_PROGRESS);
     }
 
-    void PrintPage(HDC dc, int index, int x, int y, int w, int h, bool gray) {
-        FPDF_PAGE page = FPDF_LoadPage(print->doc, index);
-        // Printing ignores form fields and notes unless they are made part of the page.
-        if (page && FPDFPage_GetAnnotCount(page) > 0 && FPDFPage_Flatten(page, FLAT_PRINT) == FLATTEN_SUCCESS) {
-            FPDF_ClosePage(page);
-            page = FPDF_LoadPage(print->doc, index);
+    // Sends the page to the printer as strips of pixels: x, y, w, h are where it goes, in the printer's own pixels.
+    bool PrintPage(HDC dc, int index, int x, int y, int w, int h, bool gray) {
+        if (w < 1 || h < 1) return true;
+        // What lies outside the printable part is left out.
+        RECT paper{0, 0, GetDeviceCaps(dc, HORZRES), GetDeviceCaps(dc, VERTRES)}, all{x, y, x + w, y + h}, seen;
+        if (!IntersectRect(&seen, &all, &paper)) return true;
+        double kx = (std::min)(1.0, double(kPrintDpi) / GetDeviceCaps(dc, LOGPIXELSX)), ky = (std::min)(1.0, double(kPrintDpi) / GetDeviceCaps(dc, LOGPIXELSY));
+        Want t{index};
+        t.w = (std::max)(1, int(std::lround(w * kx)));
+        t.h = (std::max)(1, int(std::lround(h * ky)));
+        // From a pixel of the drawing to one of the printer. The edges of neighboring strips land on the same one.
+        auto toX = [&](int v) { return x + int(std::llround(double(v) * w / t.w)); };
+        auto toY = [&](int v) { return y + int(std::llround(double(v) * h / t.h)); };
+        int left = int((seen.left - x) * kx), right = (std::min)(t.w, int(std::ceil((seen.right - x) * kx)) + 1);
+        int top = int((seen.top - y) * ky), bottom = (std::min)(t.h, int(std::ceil((seen.bottom - y) * ky)) + 1);
+        int width = right - left, strip = (std::max)(1, kStripPixels / width);
+        SetStretchBltMode(dc, COLORONCOLOR);
+        for (int from = top; from < bottom && !printCancel; from += strip) {
+            t.area = {left, from, right, (std::min)(bottom, from + strip)};
+            int rows = t.area.bottom - t.area.top;
+            HANDLE section;
+            auto bmp = NewBitmap(t, section);
+            if (!section) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            try {
+                Draw(Op::PrintRender, t, gray, section, kPrintMs, [&] { return printCancel.load(); });
+            } catch (...) {
+                CloseHandle(section);
+                throw;
+            }
+            CloseHandle(section);
+            if (printCancel) break;
+            // Nothing is sent for the empty top and bottom of a strip.
+            auto* px = static_cast<const DWORD*>(bmp->bits);
+            auto blank = [&](int row) {
+                const DWORD* p = px + size_t(row) * width;
+                return std::all_of(p, p + width, [](DWORD c) { return (c & 0xFFFFFF) == 0xFFFFFF; });
+            };
+            int a = 0, b = rows;
+            while (a < b && blank(a)) a++;
+            while (b > a && blank(b - 1)) b--;
+            if (a == b) continue;
+            BITMAPINFO bi{};
+            bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -(b - a), 1, 32, BI_RGB};
+            int y0 = toY(from + a), y1 = toY(from + b), x0 = toX(left), x1 = toX(right);
+            if (StretchDIBits(dc, x0, y0, x1 - x0, y1 - y0, 0, 0, width, b - a, px + size_t(a) * width, &bi, DIB_RGB_COLORS, SRCCOPY) <= 0) return false;
         }
-        if (!page) return;
-        int saved = SaveDC(dc);
-        FPDF_RenderPage(dc, page, x, y, w, h, 0, FPDF_PRINTING | (gray ? FPDF_GRAYSCALE : 0));
-        RestoreDC(dc, saved);
-        FPDF_ClosePage(page);
+        return true;
     }
 
-    // Renders here, recognizes on a thread of its own: recognition can take a second.
+    // Recognition can take a second, so it gets a thread, and a sandbox of its own: it deals with a picture from the
+    // PDF, and needs more of Windows than PDFium may have.
     void DoOcr() {
         OcrTask task;
         unsigned id, batch;
@@ -991,44 +893,85 @@ struct Engine::Impl {
             auto it = texts.find(task.page);
             if (it != texts.end()) { known = true; hasText = it->second->HasText(); }
         }
-        if (task.all) {
-            if (!known) hasText = ExtractText(task.page, false)->HasText();
-            if (hasText) { CountOcr(batch); return; }
-        }
-        FPDF_PAGE p = Page(task.page);
-        if (!p) {
+        auto finish = [=](OcrResult r) {
             if (task.all) CountOcr(batch);
-            else Post(WM_ENG_OCR, task.page, OCR_FAILED);
-            return;
+            else Post(WM_ENG_OCR, task.page, r);
+        };
+        busyPage = task.page;
+        Want t{task.page};
+        HANDLE section = nullptr;
+        std::shared_ptr<PageBitmap> bmp;
+        double pw, ph, scale;
+        try {
+            if (task.all) {
+                if (!known) hasText = ExtractText(task.page, false)->HasText();
+                if (hasText) { CountOcr(batch); return; }
+            }
+            {
+                std::lock_guard<std::mutex> lk(m);
+                hasText = bad.count(task.page) != 0;
+            }
+            if (hasText) { finish(OCR_FAILED); return; }
+            PageSize size = AskSizes(Op::Sizes, task.page, 1, 0)[0];
+            pw = size.w;
+            ph = size.h;
+            if (task.rotation & 1) std::swap(pw, ph);
+            scale = (std::min)({300 / 72.0, OcrMaxDimension() / (std::max)(pw, ph), std::sqrt(40e6 / (pw * ph))});
+            t.w = (std::max)(1, int(pw * scale));
+            t.h = (std::max)(1, int(ph * scale));
+            t.area = {0, 0, t.w, t.h};
+            t.rotation = task.rotation;
+            bmp = NewBitmap(t, section);
+            if (!section) { finish(OCR_FAILED); return; }
+            Draw(Op::Render, t, false, section, kPatienceMs, Replaced());
+        } catch (const Lost&) {
+            if (section) CloseHandle(section);
+            finish(OCR_FAILED);
+            throw;
         }
-        double pw = FPDF_GetPageWidthF(p), ph = FPDF_GetPageHeightF(p);
-        if (task.rotation & 1) std::swap(pw, ph);
-        double scale = (std::min)({300 / 72.0, OcrMaxDimension() / (std::max)(pw, ph), std::sqrt(40e6 / (pw * ph))});
-        int w = (std::max)(1, int(pw * scale)), h = (std::max)(1, int(ph * scale));
-        auto pixels = std::make_shared<std::vector<unsigned char>>(size_t(w) * h * 4);
-        FPDF_BITMAP fb = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRx, pixels->data(), w * 4);
-        FPDFBitmap_FillRect(fb, 0, 0, w, h, 0xFFFFFFFF);
-        FPDF_RenderPageBitmap(fb, p, 0, 0, w, h, task.rotation, FPDF_ANNOT);
-        if (form) FPDF_FFLDraw(form, fb, p, 0, 0, w, h, task.rotation, FPDF_ANNOT);
-        FPDFBitmap_Destroy(fb);
+        std::shared_ptr<Sandbox> box;
         {
             std::lock_guard<std::mutex> lk(m);
             ocrRunning++;
+            if (!idleOcr.empty()) {
+                box = idleOcr.back();
+                idleOcr.pop_back();
+            }
         }
+        if (!box) box = std::make_shared<Sandbox>(Sandbox::Ocr);
 
         std::thread([=] {
             auto layer = std::make_shared<TextLayer>();
+            OcrResult r = OCR_FAILED;
+            try {
+                Writer w;
+                w.Put(box->Give(section, SECTION_MAP_READ));
+                w.Put(t.w);
+                w.Put(t.h);
+                w.Text(task.language);
+                auto reply = box->Call(Op::Ocr, w, [](double ms) { return kPrintMs - ms; });
+                Reader in(reply);
+                int got = in.Get<int>();
+                if (in.ok && got >= OCR_OK && got <= OCR_FAILED && ReadText(in, *layer)) r = OcrResult(got);
+                else box->Kill();
+            } catch (const Lost&) {
+            }
+            CloseHandle(section);
             layer->ocr = true;
-            OcrResult r = RecognizeText(pixels->data(), w, h, task.language, *layer);
             for (auto& g : layer->glyphs)
                 g = Rotated({g.ch, float(g.l / scale), float(g.t / scale), float(g.r / scale), float(g.b / scale)}, 4 - task.rotation, float(pw), float(ph));
             {
                 std::lock_guard<std::mutex> lk(m);
                 ocrRunning--;
+                idleOcr.push_back(box);
                 if (docId == id) {
                     if (r == OCR_OK) {
                         texts[task.page] = layer;
-                        folded.erase(task.page);
+                        auto f = folded.find(task.page);
+                        if (f != folded.end()) {
+                            foldedSize -= f->second->size();
+                            folded.erase(f);
+                        }
                     }
                     if (!task.all) Post(WM_ENG_OCR, task.page, r);
                 }
@@ -1047,10 +990,14 @@ struct Engine::Impl {
     }
 };
 
-void Engine::Start(HWND notify) {
+void Engine::Prepare() {
     d = new Impl;  // lives until the process ends
-    d->hwnd = notify;
     std::thread([this] { d->Run(); }).detach();
+}
+
+void Engine::Start(HWND notify) {
+    if (!d) Prepare();
+    d->hwnd = notify;
 }
 
 void Engine::Open(std::wstring path, std::string password) {
@@ -1074,9 +1021,11 @@ void Engine::Open(std::wstring path, std::string password) {
         d->copying = false;
         d->query.clear();
         d->folded.clear();
+        d->foldedSize = 0;
         d->ResetSearch();
         d->epoch++;
     }
+    SetEvent(d->wake);
     d->cv.notify_one();
 }
 
@@ -1088,6 +1037,7 @@ void Engine::SetWants(std::vector<Want> render, std::vector<int> text, int curre
         d->current = currentPage;
         d->epoch++;
     }
+    SetEvent(d->wake);
     d->cv.notify_one();
 }
 
@@ -1239,4 +1189,12 @@ void Engine::Print(PrintJob job) {
     d->cv.notify_one();
 }
 
-void Engine::CancelPrint() { d->printCancel = true; }
+void Engine::CancelPrint() {
+    d->printCancel = true;
+    SetEvent(d->wake);
+}
+
+DWORD Engine::LastError() {
+    std::lock_guard<std::mutex> lk(d->m);
+    return d->lastError;
+}

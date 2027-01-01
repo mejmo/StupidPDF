@@ -39,8 +39,6 @@ bad = 0
 for seed, p, _ in runs:
     try: out = p.communicate(timeout=seconds + 60)[0]
     except subprocess.TimeoutExpired: p.kill(); out = p.communicate()[0] + '\nstuck'
-    # PDFium can be kept busy forever, which only a process of its own can end. Until it has one, just mention it.
-    if p.returncode == 3: print('hang', 'seed', seed, '-', out.strip(), flush=True); continue
     bad += p.returncode != 0
     print('ok  ' if p.returncode == 0 else f'FAIL (exit {p.returncode & 0xffffffff:#x}, files kept: fuzz{seed}a.pdf, fuzz{seed}b.pdf)', 'seed', seed, '-', out.strip()[:4000], flush=True)
 for f in names: os.remove(f)

@@ -3,7 +3,7 @@
 Changes this user's StupidPDF settings and clipboard, and puts them back. Don't run it twice at the same time. Output goes to build/featuretest.
 Usage: python tests/feature_test.py [case ...]
 """
-import http.server, os, subprocess, sys, threading
+import http.server, os, subprocess, sys, threading, zlib
 from ui import *
 import pymupdf
 from PIL import Image
@@ -188,6 +188,89 @@ def t_protections():
     got['CETCOMPAT'] = any(word(e + 12) == 20 and word(word(e + 24)) & 1 for e in entries)
     assert all(got.values()), got; return ', '.join(got) + '; shadow stack ' + ('on' if stack else 'not supported on this computer')
 
+def child(a):
+    """The one sandbox that reads PDFs."""
+    return wait(lambda: len(sandboxes(a.p.pid)[0]) == 1 and sandboxes(a.p.pid)[0][0])
+def modules(pid):
+    k.OpenProcess.restype = P; h = P(k.OpenProcess(0x410, False, pid)); m = (C.c_void_p * 1000)(); n = W.DWORD(); b = C.create_unicode_buffer(600)
+    assert k.K32EnumProcessModules(h, m, C.sizeof(m), C.byref(n)), C.GetLastError(); out = []
+    for i in range(n.value // 8): k.K32GetModuleBaseNameW(h, P(m[i]), b, 600); out.append(b.value.lower())
+    k.CloseHandle(h); return out
+
+def t_sandbox():
+    """PDFium is only in a process that Windows says is a container without any capabilities."""
+    a = start('book.pdf')
+    try:
+        c = child(a); assert 'pdfium.dll' not in modules(a.p.pid) and 'pdfium.dll' in modules(c)
+        adv = C.WinDLL('advapi32'); k.OpenProcess.restype = P; got = {}
+        for name, pid in (('window', a.p.pid), ('sandbox', c)):
+            h = P(k.OpenProcess(0x400, False, pid)); t = P(); assert adv.OpenProcessToken(h, 8, C.byref(t)); v = W.DWORD(); n = W.DWORD(); b = C.create_string_buffer(9000)
+            assert adv.GetTokenInformation(t, 29, C.byref(v), 4, C.byref(n)); assert adv.GetTokenInformation(t, 30, b, 9000, C.byref(n))  # IsAppContainer, Capabilities
+            pol = {}
+            for policy in (2, 6, 9, 10, 13):
+                x = W.DWORD(); assert k.GetProcessMitigationPolicy(h, policy, C.byref(x), 4); pol[policy] = x.value
+            got[name] = (v.value, int.from_bytes(b.raw[:4], 'little'), pol); k.CloseHandle(t); k.CloseHandle(h)
+        assert got['window'][0] == 0 and got['sandbox'][:2] == (1, 0), got
+        pol = got['sandbox'][2]; assert pol[2] & 1 and pol[6] & 1 and pol[9] & 1 and pol[10] & 3 == 3 and pol[13] & 1, pol  # code, extensions, fonts, DLLs, children
+        return 'PDFium only in a container without capabilities, dynamic code or child processes'
+    finally: a.kill()
+
+def t_crash():
+    a = start('book.pdf')
+    try:
+        c = child(a); h = P(k.OpenProcess(1, False, c)); assert k.TerminateProcess(h, 0xC0000005 - 2**32); k.CloseHandle(h)
+        a.cmd(CMD['end']); wait(lambda: not re.search(r'\d+ / \d+', a.title())); time.sleep(.3); image(a, 'crashed'); assert a.p.poll() is None
+        a.cmd(CMD['reload']); a.ready(); assert page(a) == 1 and child(a) != c; a.cmd(CMD['all']); assert 'Chapter 12' in a.copy()
+        return 'window stays, says so, and F5 opens the file again'
+    finally: a.kill()
+
+def t_nosandbox():
+    a = App(path('book.pdf'), 1000, 1200, alone=True)
+    try:
+        time.sleep(2); image(a, 'nosandbox'); assert not re.search(r'\d+ / \d+', a.title()) and a.p.poll() is None and sandboxes(a.p.pid) == ([], []) and 'pdfium.dll' not in modules(a.p.pid)
+        return 'nothing is opened without a sandbox'
+    finally: a.kill()
+
+def t_hang():
+    """A page that takes forever: the others stay usable, and the page itself is given up after half a minute."""
+    o = simple(b'BT /F1 30 Tf 40 700 Td (First) Tj ET')
+    o[2] = b'<</Type/Pages/Kids[3 0 R 10 0 R 11 0 R]/Count 3>>'
+    o[10] = b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Resources<</ColorSpace<</P/Pattern>>/Pattern<</P1 12 0 R>>>>/Contents 13 0 R>>'
+    o[11] = o[3].replace(b'4 0 R', b'14 0 R'); o[14] = stream(b'', b'BT /F1 30 Tf 40 700 Td (Third) Tj ET')
+    o[12] = stream(b'/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 20 20]/XStep 0.00001/YStep 0.00001/Resources<<>>', b'1 0 0 rg 0 0 9 9 re f')
+    o[13] = stream(b'', b'/P cs /P1 scn 0 0 600 800 re f'); raw('hang.pdf', o); a = None
+    try:
+        a = App(path('hang.pdf'), 1000, 700, 3000); a.ready(); first = child(a); a.cmd(CMD['page_fit']); a.cmd(CMD['nextpage']); time.sleep(1); a.cmd(CMD['nextpage']); t = time.time()
+        wait(lambda: sandboxes(a.p.pid)[0] not in ([], [first]), 15); left = time.time() - t; second = child(a)
+        a.cmd(CMD['prevpage']); t = time.time(); wait(lambda: sandboxes(a.p.pid)[0] not in ([], [first], [second]), 45); stuck = time.time() - t
+        time.sleep(.5); image(a, 'hang'); third = child(a); a.cmd(CMD['all']); text = a.copy(20); assert 'First' in text and 'Third' in text, text
+        time.sleep(1); assert child(a) == third, 'tried again'; return f'ended {left:.0f} s after leaving the page, {stuck:.0f} s while looking at it; the rest works'
+    finally: a and (a.kill(), a.p.wait(10)); os.remove(path('hang.pdf'))
+
+def t_memory():
+    """Small files that unfold to many gigabytes: the sandbox stops at 2 GB, and the window hardly notices."""
+    forms = simple(b'/X10 Do')
+    forms[3] = forms[3].replace(b'/Resources<<', b'/Resources<</XObject<</X10 20 0 R>>')
+    for i in range(10): forms[20 + i] = stream(b'/Type/XObject/Subtype/Form/BBox[0 0 600 800]/Resources<</XObject<</X %d 0 R>>>>' % (21 + i), b'/X Do ' * 10)
+    forms[30] = stream(b'/Type/XObject/Subtype/Form/BBox[0 0 600 800]', b'0 0 9 9 re f ' * 10)
+    z = zlib.compressobj(9); inner = b''.join(z.compress(b' ' * (1 << 24)) for _ in range(192)) + z.flush(); spaces = simple(); spaces[4] = stream(b'/Filter[/FlateDecode/FlateDecode]', zlib.compress(inner, 9))
+    done = []
+    for name, o in (('forms', forms), ('spaces', spaces)):
+        raw(name + '.pdf', o); a = None
+        try:
+            a = App(path(name + '.pdf'), 1000, 700, 3500); most = frozen = 0; end = time.time() + 45; seen = set()
+            while time.time() < end and a.p.poll() is None:
+                t = time.time(); u.SendMessageW(a.h, 0, 0, 0); frozen = max(frozen, time.time() - t); now = sandboxes(a.p.pid)[0]; seen |= set(now)
+                for c in now:
+                    try: most = max(most, memory(c))
+                    except AssertionError: pass
+                if len(seen) > 1 or seen and not now: break
+                time.sleep(.05)
+            time.sleep(1); image(a, name); assert a.p.poll() is None, name + ': window gone'; mb = memory(a.p.pid); assert most <= 2100 and mb < 300 and frozen < .5, (name, most, mb, frozen)
+            done.append(f'{name}: sandbox {most} MB, window {mb} MB')
+        finally: a and (a.kill(), a.p.wait(10)); os.remove(path(name + '.pdf'))
+    return '; '.join(done)
+
 def t_active():
     """Actions that try to run or contact something: on opening, and after a click on each. Nothing may come of them."""
     hits = []
@@ -213,9 +296,8 @@ def t_active():
             a.cmd(CMD['zoom100']); a.cmd(CMD['home']); time.sleep(.3)
             for i in range(len(acts)): click(a, at(a, 100, 800 - 710 + i * 30)); time.sleep(.1)
             time.sleep(1); image(a, 'active')
-            ps = f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={a.p.pid}' | Measure-Object).Count"
-            children = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True).stdout.strip()
-            assert a.p.poll() is None and not hits and children == '0', (a.p.poll(), hits, children)
+            ours, others = sandboxes(a.p.pid); more = [sandboxes(c) for c in ours]
+            assert a.p.poll() is None and not hits and len(ours) == 1 and not others and more == [([], [])], (a.p.poll(), hits, ours, others, more)
         finally: a.kill(); a.p.wait(10)
     finally: web.shutdown(); os.remove(path('active.pdf'))
     return f'{len(acts)} kinds of actions: nothing started, nothing contacted'
@@ -242,7 +324,7 @@ def t_limits():
                     t = time.time(); u.SendMessageW(a.h, 0, 0, 0); count = u.SendMessageW(tree(a), 0x1105, 0, 0) if tree(a) else 0
                     frozen = max(frozen, time.time() - t); time.sleep(.01)
                     if name == 'many' and count == n or name != 'many' and time.time() > end - 9: break
-                ended = a.p.poll() is not None; mb = 0 if ended else memory(a.p.pid)
+                ended = a.p.poll() is not None; mb = 0 if ended else memory(a.p.pid) + sum(map(memory, sandboxes(a.p.pid)[0]))
                 done.append(f'{name} ' + ('ended' if ended else f'{mb} MB/{frozen * 1000:.0f} ms'))
                 if ended or mb >= 300 or frozen >= .5 or name == 'many' and count != n: bad.append(name)
             finally: a.kill(); a.p.wait(10)

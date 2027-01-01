@@ -1,0 +1,319 @@
+#include "sandbox.h"
+#include <aclapi.h>
+#include <userenv.h>
+#include <algorithm>
+#include <cwchar>
+
+#ifdef SANDBOX_TEST_HOOKS
+DWORD StartProbe();  // unit_test.cpp
+void HandleProbe(Op op, Reader& in, Writer& out);
+#endif
+
+// The name under which Windows knows the container. It has no capabilities: not even access to the internet.
+static const wchar_t kProfile[] = L"StupidPDF.Sandbox";
+static const size_t kMemory = size_t(2) << 30;
+static const wchar_t* const kRoles[] = {L"pdf", L"ocr", L"probe", L"probeocr"};
+
+static double Now() {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return c.QuadPart * 1000.0 / f.QuadPart;
+}
+
+static std::wstring ExePath() {
+    static wchar_t exe[32768];
+    GetModuleFileNameW(nullptr, exe, _countof(exe));
+    return exe;
+}
+
+static bool InContainer(HANDLE process) {
+    HANDLE token;
+    DWORD is = 0, n;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    bool ok = GetTokenInformation(token, TokenIsAppContainer, &is, sizeof is, &n) && is;
+    CloseHandle(token);
+    return ok;
+}
+
+// ---- the window's side ----
+
+// A folder of the user's own, unlike Program Files, is closed to containers. Opens just our two files, which hold
+// nothing secret, and only to our own container.
+static bool LetContainerRead(PSID sid) {
+    std::wstring exe = ExePath(), dll = exe.substr(0, exe.rfind(L'\\') + 1) + L"pdfium.dll";
+    bool ok = true;
+    for (std::wstring* file : {&exe, &dll}) {
+        PACL old = nullptr, acl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        EXPLICIT_ACCESSW a{};
+        a.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        a.grfAccessMode = GRANT_ACCESS;
+        a.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        a.Trustee.ptstrName = static_cast<LPWSTR>(sid);
+        ok = ok && !GetNamedSecurityInfoW(file->c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &sd) &&
+             !SetEntriesInAclW(1, &a, old, &acl) &&
+             !SetNamedSecurityInfoW(file->data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr);
+        if (acl) LocalFree(acl);
+        if (sd) LocalFree(sd);
+    }
+    return ok;
+}
+
+static PSID ContainerSid() {
+    static PSID sid = [] {
+        PSID s = nullptr;
+        return SUCCEEDED(DeriveAppContainerSidFromAppContainerName(kProfile, &s)) ? s : nullptr;
+    }();
+    return sid;
+}
+
+static PSID CapabilitySid(const wchar_t* name) {
+    PSID *groups = nullptr, *sids = nullptr;
+    DWORD g = 0, n = 0;
+    // Not in every version of the import libraries.
+    using Derive = BOOL(WINAPI*)(LPCWSTR, PSID**, DWORD*, PSID**, DWORD*);
+    auto derive = reinterpret_cast<Derive>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "DeriveCapabilitySidsFromName"));
+    return derive && derive(name, &groups, &g, &sids, &n) && n ? sids[0] : nullptr;
+}
+
+void Sandbox::Start() {
+    if (process) return;
+    auto fail = [&](DWORD code = GetLastError()) {
+        Kill();
+        throw Lost{Lost::NOSANDBOX, code};
+    };
+    SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
+    map = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, DWORD(kChannelSize), nullptr);
+    request = CreateEventW(&inherit, FALSE, FALSE, nullptr);
+    reply = CreateEventW(&inherit, FALSE, FALSE, nullptr);
+    job = CreateJobObjectW(nullptr, nullptr);
+    if (!map || !request || !reply || !job) fail();
+    channel = static_cast<Channel*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0));
+    if (!channel) fail();
+
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+                                              JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    limits.ProcessMemoryLimit = kMemory;
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS | JOB_OBJECT_UILIMIT_EXITWINDOWS |
+                                       JOB_OBJECT_UILIMIT_GLOBALATOMS | JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD |
+                                       JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_WRITECLIPBOARD};
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits) ||
+        !SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof ui)) fail();
+
+    SECURITY_CAPABILITIES container{ContainerSid()};
+    if (!container.AppContainerSid) fail();
+    // Text recognition is a part of Windows that doesn't work without these two. The second one also lets it read, but
+    // not write, settings of other programs in the registry; there is no way for it to send them anywhere.
+    SID_AND_ATTRIBUTES forOcr[2]{};
+    if (role == Ocr || role == ProbeOcr) {
+        static PSID sids[] = {CapabilitySid(L"lpacCom"), CapabilitySid(L"registryRead")};
+        for (int i = 0; i < 2; i++) {
+            if (!sids[i]) fail(ERROR_NOT_SUPPORTED);
+            forOcr[i] = {sids[i], SE_GROUP_ENABLED};
+        }
+        container.Capabilities = forOcr;
+        container.CapabilityCount = 2;
+    }
+    HANDLE handles[] = {map, request, reply};
+    DWORD noChildren = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED, lessAccess = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    DWORD64 protections = PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON | PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON |
+                          PROCESS_CREATION_MITIGATION_POLICY_FONT_DISABLE_ALWAYS_ON | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON |
+                          PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON | PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON;
+    struct Attribute { DWORD_PTR what; void* value; size_t size; };
+    std::vector<Attribute> attributes{{PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles}, {PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job}};
+#ifndef SANDBOX_UNCONFINED  // only defined for fuzzing with AddressSanitizer, which doesn't work in a container
+    attributes.push_back({PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &container, sizeof container});
+    attributes.push_back({PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &noChildren, sizeof noChildren});
+    attributes.push_back({PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &protections, sizeof protections});
+    attributes.push_back({PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &lessAccess, sizeof lessAccess});
+#endif
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, DWORD(attributes.size()), 0, &size);
+    std::vector<char> buffer(size);
+    auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+    if (!InitializeProcThreadAttributeList(list, DWORD(attributes.size()), 0, &size)) fail();
+    for (auto& a : attributes)
+        if (!UpdateProcThreadAttribute(list, 0, a.what, a.value, a.size, nullptr, nullptr)) fail();
+
+    std::wstring exe = ExePath(), command = L"\"" + exe + L"\" --sandbox " + kRoles[role];
+    for (HANDLE h : handles) command += L" " + std::to_wstring(reinterpret_cast<unsigned long long>(h));
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_FORCEOFFFEEDBACK;
+    si.lpAttributeList = list;
+    PROCESS_INFORMATION pi{};
+    // The user's environment would tell names and paths. Windows puts the container's own folder in LOCALAPPDATA.
+    wchar_t windows[MAX_PATH];
+    GetWindowsDirectoryW(windows, MAX_PATH);
+    std::wstring environment = std::wstring(L"LOCALAPPDATA=-") + L'\0' + L"SystemRoot=" + windows + L'\0';
+    environment += L'\0';
+    auto create = [&] {
+        return CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+                              environment.data(), windows, &si.StartupInfo, &pi);
+    };
+    bool ok = create();
+    DWORD error = ok ? 0 : GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND) {  // the first time for this user
+        PSID sid = nullptr;
+        if (SUCCEEDED(CreateAppContainerProfile(kProfile, L"StupidPDF", L"Reads PDFs without access to anything else", nullptr, 0, &sid))) FreeSid(sid);
+        ok = create();
+        error = ok ? 0 : GetLastError();
+    }
+    DeleteProcThreadAttributeList(list);
+    if (!ok) fail(error);
+    CloseHandle(pi.hThread);
+    process = pi.hProcess;
+    id = pi.dwProcessId;
+#ifndef SANDBOX_UNCONFINED
+    if (!InContainer(process)) fail(ERROR_ACCESS_DENIED);
+#endif
+}
+
+void Sandbox::Kill() {
+    if (job) TerminateJobObject(job, 1);
+    if (channel) UnmapViewOfFile(channel);
+    for (HANDLE* h : {&process, &job, &map, &request, &reply}) {
+        if (*h) CloseHandle(*h);
+        *h = nullptr;
+    }
+    channel = nullptr;
+    ready = false;
+}
+
+std::vector<unsigned char> Sandbox::Wait(const Patience& patience, HANDLE wake) {
+    double start = Now();
+    for (;;) {
+        double more = patience(Now() - start);
+        if (more < 0) {
+            Kill();
+            throw Lost{Lost::SLOW};
+        }
+        HANDLE on[] = {reply, process, wake};
+        DWORD r = WaitForMultipleObjects(wake ? 3 : 2, on, FALSE, DWORD((std::min)(more, 60000.0)) + 1);
+        if (r == WAIT_OBJECT_0) {
+            size_t n = channel->size;  // read once, and copied before anything looks at it: the sandbox can still write here
+            if (n > kMaxMessage) break;
+            auto* from = reinterpret_cast<const unsigned char*>(channel + 1);
+            return {from, from + n};
+        }
+        if (r == WAIT_OBJECT_0 + 1 || r == WAIT_FAILED) break;
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(process, &code);
+    Kill();
+    throw Lost{Lost::CRASHED, code};
+}
+
+void Sandbox::WaitReady() {
+    for (int attempt = 0; !ready; attempt++) {
+        Start();
+        std::vector<unsigned char> hello;
+        try {
+            hello = Wait([](double t) { return 20000 - t; }, nullptr);
+        } catch (const Lost& l) {
+            // A program that can't even start has no access to its own file.
+            if (l.why == Lost::CRASHED && !attempt && LetContainerRead(ContainerSid())) continue;
+            throw Lost{Lost::NOSANDBOX, l.code};
+        }
+        Reader in(hello);
+        DWORD error = in.Get<DWORD>();
+        if (!in.ok) error = ERROR_INVALID_DATA;
+        if (!error) { ready = true; return; }
+        Kill();
+        if (error == ERROR_ACCESS_DENIED && !attempt && LetContainerRead(ContainerSid())) continue;
+        throw Lost{error == ERROR_MOD_NOT_FOUND ? Lost::NOENGINE : Lost::NOSANDBOX, error};
+    }
+}
+
+unsigned long long Sandbox::Give(HANDLE h, DWORD access) {
+    WaitReady();
+    HANDLE there = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), h, process, &there, access, FALSE, 0)) {
+        DWORD code = GetLastError();
+        Kill();
+        throw Lost{Lost::CRASHED, code};
+    }
+    return reinterpret_cast<unsigned long long>(there);
+}
+
+std::vector<unsigned char> Sandbox::Call(Op op, const Writer& w, const Patience& patience, HANDLE wake) {
+    WaitReady();
+    if (w.data.size() > kMaxMessage) throw Lost{Lost::CRASHED, ERROR_INVALID_DATA};
+    ResetEvent(reply);
+    InterlockedExchange(&channel->cancel, 0);
+    memcpy(channel + 1, w.data.data(), w.data.size());
+    channel->op = DWORD(op);
+    channel->size = DWORD(w.data.size());
+    SetEvent(request);
+    return Wait(patience, wake);
+}
+
+void Sandbox::Cancel() {
+    if (channel) InterlockedExchange(&channel->cancel, 1);
+}
+
+void RemoveSandboxProfile() { DeleteAppContainerProfile(kProfile); }
+
+// ---- inside the sandbox ----
+
+static Channel* g_channel;
+
+bool SandboxCancelled() { return g_channel->cancel != 0; }
+
+int SandboxMain() {
+    // Looked at by hand, as CommandLineToArgvW would load the whole shell.
+    const wchar_t* line = GetCommandLineW();
+    const wchar_t* end = wcschr(*line == L'"' ? line + 1 : line, *line == L'"' ? L'"' : L' ');
+    wchar_t name[16];
+    unsigned long long numbers[3];
+    if (!end || swscanf_s(end + (*end == L'"'), L" --sandbox %15ls %llu %llu %llu", name, unsigned(_countof(name)), &numbers[0], &numbers[1], &numbers[2]) != 4) return -1;
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#ifndef SANDBOX_UNCONFINED
+    if (!InContainer(GetCurrentProcess())) return 2;
+#endif
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    HANDLE handles[3];
+    for (int i = 0; i < 3; i++) handles[i] = reinterpret_cast<HANDLE>(numbers[i]);
+    g_channel = static_cast<Channel*>(MapViewOfFile(handles[0], FILE_MAP_WRITE, 0, 0, 0));
+    if (!g_channel) return 3;
+
+    std::wstring role = name;
+    Handler handle = nullptr;
+    DWORD error = 0;
+    if (role == kRoles[Sandbox::Pdf]) {
+        handle = HandlePdf;
+        error = StartPdf();
+    } else if (role == kRoles[Sandbox::Ocr]) {
+        handle = HandleOcr;
+#ifdef SANDBOX_TEST_HOOKS
+    } else if (role == kRoles[Sandbox::Probe] || role == kRoles[Sandbox::ProbeOcr]) {
+        handle = HandleProbe;
+        error = StartProbe();
+#endif
+    } else {
+        return 4;
+    }
+
+    Writer out;
+    out.Put(error);
+    auto answer = [&] {
+        if (out.data.size() > kMaxMessage) ExitProcess(5);
+        memcpy(g_channel + 1, out.data.data(), out.data.size());
+        g_channel->size = DWORD(out.data.size());
+        SetEvent(handles[2]);
+    };
+    answer();
+    while (WaitForSingleObject(handles[1], INFINITE) == WAIT_OBJECT_0) {
+        auto* from = reinterpret_cast<const unsigned char*>(g_channel + 1);
+        std::vector<unsigned char> data(from, from + (std::min)(size_t(g_channel->size), kMaxMessage));
+        Op op = Op(g_channel->op);
+        Reader in(data);
+        out.data.clear();
+        handle(op, in, out);
+        answer();
+    }
+    return 0;
+}

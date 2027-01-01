@@ -50,6 +50,9 @@ Root: HKA; Subkey: "Software\StupidPDF\Capabilities"; ValueType: string; ValueNa
 Root: HKA; Subkey: "Software\StupidPDF\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pdf"; ValueData: "StupidPDF.Document"
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#App}"; ValueData: "Software\StupidPDF\Capabilities"; Flags: uninsdeletevalue
 
+[UninstallRun]
+Filename: "{app}\{#App}.exe"; Parameters: "--uninstall"; RunOnceId: "Sandbox"
+
 [Run]
 Filename: "ms-settings:defaultapps?registeredAppUser={#App}"; Description: "Make StupidPDF the default PDF app (opens Windows Settings)"; Flags: postinstall shellexec nowait skipifsilent
 Filename: "{app}\{#App}.exe"; Description: "Start StupidPDF"; Flags: postinstall nowait skipifsilent unchecked

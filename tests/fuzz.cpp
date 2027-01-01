@@ -1,5 +1,5 @@
-// Opens damaged copies of PDFs with the real engine and asks for everything the window would: pages, text, links,
-// contents, search and copying. Passes if it is still running at the end.
+// Opens damaged copies of PDFs with the real engine, sandbox included, and asks for everything the window would: pages, text, links,
+// contents, search and copying. Passes if the sandbox never crashed.
 // Usage: fuzz <seconds> <random seed> <folder for its files> a.pdf b.pdf ...     Build with -DASAN=ON to find more.
 #include <windows.h>
 #include <cstdio>
@@ -8,14 +8,13 @@
 #include <iterator>
 #include <memory>
 #include <random>
-#include "../src/engine.h"
+#include "../src/sandbox.h"
 
 static std::mt19937 rnd;
 static size_t Below(size_t n) { return n ? rnd() % n : 0; }
 
 static void Damage(std::string& s) {
-    // To add once PDFium runs in a process that can be stopped: "0.00001". As the step of a pattern it takes forever.
-    static const char* words[] = {"0", "-1", "65536", "2147483647", "-2147483648", "4294967296", "1e38", "null", "[", "]", "<<", ">>", "R", "endstream"};
+    static const char* words[] = {"0", "-1", "65536", "2147483647", "-2147483648", "4294967296", "1e38", "0.00001", "null", "[", "]", "<<", ">>", "R", "endstream"};
     for (size_t n = 1 + Below(12); n && !s.empty(); n--) {
         size_t at = Below(s.size()), len = (std::min)(s.size() - at, 1 + Below(64));
         switch (Below(6)) {
@@ -53,6 +52,7 @@ static bool Wait(HWND w, UINT what, DWORD ms, WPARAM* result = nullptr) {
 }
 
 int main(int argc, char** argv) {
+    if (int r = SandboxMain(); r >= 0) return r;
     if (argc < 5) return 2;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     rnd.seed(atoi(argv[2]));
@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
     HWND w = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
     Engine eng;
     eng.Start(w);
-    int files = 0, opened = 0, slow = 0;
+    int files = 0, opened = 0, slow = 0, hung = 0;
     for (ULONGLONG end = GetTickCount64() + 1000ull * atoi(argv[1]); GetTickCount64() < end; files++) {
         std::string s = seeds[files % seeds.size()];
         if (files >= int(seeds.size())) Damage(s);  // the first ones as they are, to see that this works at all
@@ -73,7 +73,9 @@ int main(int argc, char** argv) {
         std::ofstream(file, std::ios::binary).write(s.data(), s.size());
         eng.Open(std::wstring(file.begin(), file.end()), "");
         WPARAM r = OPEN_BAD;
-        if (!Wait(w, WM_ENG_OPENED, 20000, &r)) { printf("stuck before opening %s\n", file.c_str()); fflush(stdout); TerminateProcess(GetCurrentProcess(), 3); }
+        if (!Wait(w, WM_ENG_OPENED, 40000, &r)) { printf("stuck before opening %s\n", file.c_str()); fflush(stdout); TerminateProcess(GetCurrentProcess(), 3); }
+        if (r == OPEN_SLOW) { hung++; continue; }
+        if (r > OPEN_BAD) { printf("opening %s: result %d, error %lx\n", file.c_str(), int(r), eng.LastError()); fflush(stdout); TerminateProcess(GetCurrentProcess(), 5); }
         if (r != OPEN_OK) continue;
         opened++;
         int n = int(eng.Sizes().size()), page = int(Below(n));
@@ -88,9 +90,14 @@ int main(int argc, char** argv) {
         eng.Search(L"e", page);
         eng.Copy({0, 0}, {(std::min)(n, 3) - 1, 1000});
         Wait(w, WM_ENG_COPIED, 300);
+        if (eng.Sizes().empty()) {  // what the window would see as a crash
+            printf("crash in %s, error %lx\n", file.c_str(), eng.LastError());
+            fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), 5);
+        }
     }
     for (const char* x : {"a.pdf", "b.pdf"}) DeleteFileA((std::string(argv[3]) + "\\fuzz" + argv[2] + x).c_str());
-    printf("%d files, %d of them opened, %d slow\n", files, opened, slow);
+    printf("%d files, %d of them opened, %d slow, %d too slow to open\n", files, opened, slow, hung);
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), opened >= int(seeds.size()) ? 0 : 4);
 }

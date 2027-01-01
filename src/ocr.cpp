@@ -10,7 +10,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <algorithm>
 #include <cmath>
-#include "engine.h"
+#include "sandbox.h"
 
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Imaging;
@@ -94,4 +94,18 @@ int OcrMaxDimension() {
     return out.HasText() ? OCR_OK : OCR_NOTHING;
 } catch (...) {
     return OCR_FAILED;
+}
+
+void HandleOcr(Op op, Reader& in, Writer& out) {
+    if (op != Op::Ocr) return;
+    auto handle = in.Get<unsigned long long>();
+    int w = in.Get<int>(), h = in.Get<int>();
+    std::wstring language = in.Text(100);
+    Pixels px(handle, size_t(w) * h * 4, false);
+    TextLayer layer;
+    ::OcrResult r = px.bits ? RecognizeText(px.bits, w, h, language, layer) : OCR_FAILED;
+    if (layer.glyphs.size() > kMaxGlyphs) layer.glyphs.resize(kMaxGlyphs);
+    out.Put(int(r));
+    out.Put(DWORD(layer.glyphs.size()));
+    for (auto& g : layer.glyphs) out.Box(g);
 }

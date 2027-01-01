@@ -116,7 +116,10 @@ Actions builds, tests and signs it, and attaches the installer to the Release.
 - `src/main.cpp`: window, layout, selection, panels. Plain Win32. At startup the first page comes before
   everything else: even the menu bar is only added once the page is on screen.
 - `src/settings.cpp`, `src/theme.cpp`: what is remembered between runs (in `HKCU\Software\StupidPDF`), and dark mode.
-- `src/engine.cpp`: one worker thread that owns PDFium, rendering what is visible first.
+- `src/engine.cpp`: one worker thread that asks the sandbox for what is visible first, and doesn't trust the answers.
+- `src/sandbox.cpp`, `src/protocol.cpp`: starts this program a second time in an AppContainer and talks to it through shared
+  memory. Replies are copied, then checked.
+- `src/pdf.cpp`: everything that uses PDFium. Runs in the sandbox only.
 - `src/links.cpp`: cleans addresses found in PDFs before they are shown or opened.
 - `src/print.cpp`: Windows' Print dialog extended with layout options; sheets are laid out here, so they
   work with any printer.
@@ -124,6 +127,21 @@ Actions builds, tests and signs it, and attaches the installer to the Release.
 - `third_party/pdfium`: [PDFium](https://github.com/bblanchon/pdfium-binaries) chromium/8244, without
   JavaScript. PDFs are untrusted input, so a weekly workflow opens an issue when there is a newer release, and
   `update-pdfium.ps1` replaces this folder after checking the package's SHA-256 and signature.
+
+## Security
+
+A PDF can come from anyone, so nothing that reads its contents runs with your rights. PDFium works in a process of its own
+that Windows keeps away from your files, the registry, the network, the clipboard and other programs. It gets the one
+file to read, may use 2 GB of memory, and is ended when a page takes longer than 30 seconds. If it crashes, the window stays
+and says so. If Windows can't set it up, nothing is opened. Text recognition has a similar process, which can also read
+settings in the registry, as Windows' OCR doesn't work without that.
+
+What remains: a bug in the Windows kernel could still be a way out, as PDFium doesn't load without access to its graphics part.
+
+Pages are printed as pictures of up to 600 dpi, as page descriptions from the sandbox would have to be trusted. Text can't be
+selected in a PDF that was made by printing; it couldn't before either, when letters were sent as outlines.
+
+Links open only if they are web or mail addresses, in the exact form shown while the mouse is over them.
 
 ## License
 
