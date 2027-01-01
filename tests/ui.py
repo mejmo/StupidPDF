@@ -38,10 +38,23 @@ def clip(new=None):
         C.memmove(k.GlobalLock(h), b, C.sizeof(b)); k.GlobalUnlock(h); u.SetClipboardData(13, h)
     u.CloseClipboard(); return r
 
+def confine(process, mb):
+    """Limits the memory of a program and everything it starts, for files that try to use it all up."""
+    k.CreateJobObjectW.restype = P; job = k.CreateJobObjectW(None, None)
+    info = (C.c_uint64 * 18)(); info[2] = 0x2200; info[15] = mb << 20  # JOB_MEMORY and KILL_ON_JOB_CLOSE
+    assert k.SetInformationJobObject(P(job), 9, info, C.sizeof(info)) and k.AssignProcessToJobObject(P(job), P(int(process._handle))), C.GetLastError()
+    return job
+
+def memory(pid):
+    """Peak private memory in MB."""
+    k.OpenProcess.restype = P; h = k.OpenProcess(0x1000, False, pid); c = (C.c_uint64 * 10)(); c[0] = 80
+    assert k.K32GetProcessMemoryInfo(P(h), c, 80); k.CloseHandle(P(h)); return c[8] >> 20
+
 class App:
-    def __init__(s, f, w=1000, h=1200):
+    def __init__(s, f, w=1000, h=1200, mb=0):
         si = subprocess.STARTUPINFO(); si.dwFlags = 1; si.wShowWindow = 4  # show without stealing focus
         s.p = subprocess.Popen([EXE] + ([f] if f else []), startupinfo=si)
+        if mb: s.job = confine(s.p, mb)
         s.h = wait(s.find)
         if w: u.SetWindowPos(s.h, None, 40, 20, w, h, 0x14)
     def find(s):

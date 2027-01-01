@@ -159,6 +159,51 @@ def t_empty():
     try: a.cmd(CMD['outline']); time.sleep(.4); assert not tree(a); image(a, 'no_contents'); return 'no contents: says so'
     finally: a.kill()
 
+def raw(name, objects):
+    """Writes a PDF from scratch: {number: content}."""
+    out = b'%PDF-1.7\n'; at = {}
+    for n, c in objects.items(): at[n] = len(out); out += b'%d 0 obj\n' % n + c + b'\nendobj\n'
+    x = len(out); size = max(objects) + 1; out += b'xref\n0 %d\n' % size
+    out += b''.join(b'%010d 00000 n \n' % at[n] if n in at else b'0000000000 65535 f \n' for n in range(size))
+    with open(path(name), 'wb') as f: f.write(out + b'trailer<</Root 1 0 R/Size %d>>startxref\n%d\n%%%%EOF' % (size, x))
+def stream(d, c): return b'<<%s/Length %d>>stream\n' % (d, len(c)) + c + b'\nendstream'
+def simple(content=b'BT /F1 9 Tf 40 700 Td (x) Tj ET', root=b''):
+    return {1: b'<</Type/Catalog/Pages 2 0 R%s>>' % root, 2: b'<</Type/Pages/Kids[3 0 R]/Count 1>>',
+            3: b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R>>',
+            4: stream(b'', content), 5: b'<</Type/Font/Subtype/Type1/BaseFont/Courier>>'}
+
+def t_limits():
+    """Files made to use up memory or freeze the window. Runs with 1.5 GB at most; the files are deleted afterwards."""
+    files = {}
+    # Contents linked in a circle, with one 2 MB title
+    files['loop'] = {**simple(root=b'/Outlines 6 0 R'), 6: b'<</First 7 0 R/Last 8 0 R>>', 7: b'<</Title 9 0 R/Parent 6 0 R/Next 8 0 R>>',
+                     8: b'<</Title 9 0 R/Parent 6 0 R/Next 7 0 R>>', 9: b'(' + b'A' * (2 << 20) + b')'}
+    n = 20000  # in one long list
+    files['many'] = {**simple(root=b'/Outlines 6 0 R'), 6: b'<</First 7 0 R>>',
+                     **{7 + i: b'<</Title(Entry %d)/Dest[3 0 R/Fit]%s>>' % (i, b'/Next %d 0 R' % (8 + i) if i < n - 1 else b'') for i in range(n)}}
+    # Addresses drawn letter by letter: every letter is a link of its own
+    for name, size in (('letters', 8000), ('longletters', 20000)):
+        files[name] = simple(b'BT /F1 9 Tf 40 700 Td ' + b''.join(b'(%c) Tj ' % c for c in b'http://example.com/' + b'a' * size) + b'ET')
+    done, bad = [], []
+    try:
+        for name, objects in files.items():
+            raw(name + '.pdf', objects); a = App(path(name + '.pdf'), 1000, 800, 1500)
+            try:
+                a.ready(); time.sleep(.5); frozen = 0; u.PostMessageW(a.h, 0x111, CMD['outline'], 0); end = time.time() + 12; count = None
+                while time.time() < end and a.p.poll() is None:
+                    t = time.time(); u.SendMessageW(a.h, 0, 0, 0); count = u.SendMessageW(tree(a), 0x1105, 0, 0) if tree(a) else 0
+                    frozen = max(frozen, time.time() - t); time.sleep(.01)
+                    if name == 'many' and count == n or name != 'many' and time.time() > end - 9: break
+                ended = a.p.poll() is not None; mb = 0 if ended else memory(a.p.pid)
+                done.append(f'{name} ' + ('ended' if ended else f'{mb} MB/{frozen * 1000:.0f} ms'))
+                if ended or mb >= 300 or frozen >= .5 or name == 'many' and count != n: bad.append(name)
+            finally: a.kill(); a.p.wait(10)
+    finally:
+        for name in files:
+            if os.path.exists(path(name + '.pdf')): os.remove(path(name + '.pdf'))
+    assert not bad, (bad, done)
+    return 'memory/longest freeze: ' + ', '.join(done)
+
 if __name__ == '__main__':
     fixtures(); old = clip(); failed = 0
     cases = {k[2:]: f for k, f in list(globals().items()) if k.startswith('t_')}

@@ -12,11 +12,19 @@
 #include "fpdf_progressive.h"
 #include "fpdf_text.h"
 #include "fpdfview.h"
+#include "links.h"
 #include "print.h"
 
 static const size_t kBitmapBudget = 256u << 20;
 static const size_t kMaxTextLayers = 64;
 static const size_t kMaxOpenPages = 8;
+// Far more than real documents have. Without limits a small file can fill the memory.
+static const size_t kMaxLinks = 5000;             // on a page
+static const size_t kMaxLinkText = 1u << 20;      // characters in all addresses of a page
+static const size_t kMaxOutlineItems = 20000;
+static const size_t kMaxOutlineText = 4u << 20;   // characters in all titles and addresses, as they are in the file
+static const size_t kMaxTitle = 500;              // characters kept of each
+static const double kMaxOutlineMs = 5000;
 static const int kDarkGain = 209;  // black becomes light gray, not glaring white
 static const int kMaxOcrThreads = 3;  // for whole documents; leaves room for everything else
 static const double kProgressMs = 150;  // how often a slow page is shown while it is drawn
@@ -586,12 +594,15 @@ struct Engine::Impl {
     }
 
     // Only places in this document and web addresses; PDFs can also ask to start programs or open files.
-    void ReadAction(FPDF_ACTION action, Target& to, std::wstring& url) {
+    // budget: characters that may still be read.
+    void ReadAction(FPDF_ACTION action, Target& to, std::wstring& url, size_t& budget) {
         unsigned long type = action ? FPDFAction_GetType(action) : 0;
         if (type == PDFACTION_GOTO) to = ReadDest(FPDFAction_GetDest(doc, action));
         if (type == PDFACTION_URI) {
-            std::string s(FPDFAction_GetURIPath(doc, action, nullptr, 0), '\0');
-            if (s.empty()) return;
+            size_t n = FPDFAction_GetURIPath(doc, action, nullptr, 0);
+            if (!n || n > kMaxUrl || n > budget) return;
+            budget -= n;
+            std::string s(n, '\0');
             FPDFAction_GetURIPath(doc, action, s.data(), (unsigned long)s.size());
             s.resize(strlen(s.c_str()));
             url.resize(s.size());
@@ -613,13 +624,14 @@ struct Engine::Impl {
         FPDF_PAGE page = Page(index);
         if (!page) return out;
         int pos = 0;
+        size_t budget = kMaxLinkText;
         FPDF_LINK link;
-        while (out->size() < 5000 && FPDFLink_Enumerate(page, &pos, &link)) {
+        while (out->size() < kMaxLinks && FPDFLink_Enumerate(page, &pos, &link)) {
             Link k;
             FS_RECTF r{};
             if (!FPDFLink_GetAnnotRect(link, &r)) continue;
             k.to = ReadDest(FPDFLink_GetDest(doc, link));
-            if (k.to.page < 0) ReadAction(FPDFLink_GetAction(link), k.to, k.url);
+            if (k.to.page < 0) ReadAction(FPDFLink_GetAction(link), k.to, k.url, budget);
             k.box = ToBox(page, r.left, r.top, r.right, r.bottom);
             if (k.to.page >= 0 || !k.url.empty()) out->push_back(k);
         }
@@ -627,17 +639,18 @@ struct Engine::Impl {
         if (FPDF_TEXTPAGE tp = FPDFText_LoadPage(page)) {
             if (FPDF_PAGELINK web = FPDFLink_LoadWebLinks(tp)) {
                 int n = FPDFLink_CountWebLinks(web);
-                for (int i = 0; i < n && out->size() < 5000; i++) {
+                for (int i = 0; i < n && out->size() < kMaxLinks; i++) {
                     Link k;
                     int len = FPDFLink_GetURL(web, i, nullptr, 0);
-                    if (len <= 1) continue;
+                    if (len <= 1 || size_t(len) > kMaxUrl) continue;
                     k.url.resize(len);
                     FPDFLink_GetURL(web, i, reinterpret_cast<unsigned short*>(k.url.data()), len);
                     k.url.resize(wcslen(k.url.c_str()));
-                    for (int j = 0, m2 = FPDFLink_CountRects(web, i); j < m2; j++) {
+                    for (int j = 0, m2 = FPDFLink_CountRects(web, i); j < m2 && out->size() < kMaxLinks && budget >= k.url.size(); j++) {
                         double l, t, r, b;
                         if (!FPDFLink_GetRect(web, i, j, &l, &t, &r, &b)) continue;
                         k.box = ToBox(page, l, t, r, b);
+                        budget -= k.url.size();
                         out->push_back(k);
                     }
                 }
@@ -651,15 +664,25 @@ struct Engine::Impl {
     void DoOutline() {
         std::vector<OutlineItem> items;
         // Limits, as a damaged file can link its entries in a circle.
+        size_t budget = kMaxOutlineText;
+        bool full = false;
+        double end = NowMs() + kMaxOutlineMs;
+        auto stop = [&] {
+            if (full || items.size() >= kMaxOutlineItems || NowMs() > end) return true;
+            std::lock_guard<std::mutex> lk(m);
+            return openPending;
+        };
         auto walk = [&](auto& self, FPDF_BOOKMARK parent, int level) -> void {
-            for (auto b = FPDFBookmark_GetFirstChild(doc, parent); b && items.size() < 20000; b = FPDFBookmark_GetNextSibling(doc, b)) {
+            for (auto b = FPDFBookmark_GetFirstChild(doc, parent); b && !stop(); b = FPDFBookmark_GetNextSibling(doc, b)) {
                 OutlineItem it;
                 it.level = level;
                 it.title.resize(FPDFBookmark_GetTitle(b, nullptr, 0) / 2);
+                if (it.title.size() > budget) { full = true; return; }
+                budget -= it.title.size();
                 if (!it.title.empty()) FPDFBookmark_GetTitle(b, it.title.data(), (unsigned long)(it.title.size() * 2));
-                it.title.resize(wcslen(it.title.c_str()));
+                it.title = std::wstring(it.title.c_str(), wcsnlen(it.title.c_str(), kMaxTitle));
                 it.to = ReadDest(FPDFBookmark_GetDest(doc, b));
-                if (it.to.page < 0) ReadAction(FPDFBookmark_GetAction(b), it.to, it.url);
+                if (it.to.page < 0) ReadAction(FPDFBookmark_GetAction(b), it.to, it.url, budget);
                 items.push_back(std::move(it));
                 if (level < 30) self(self, b, level + 1);
             }

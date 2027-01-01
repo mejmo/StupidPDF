@@ -23,7 +23,7 @@ static const wchar_t kApp[] = L"StupidPDF";
 static const COLORREF kBackground = RGB(82, 86, 89), kDarkBackground = RGB(46, 47, 50);
 static const double kMaxWhole = 16e6;  // pages with more pixels than this are kept blurry + a sharp visible part
 static const double kMinZoom = 0.1, kMaxZoom = 32;
-enum { TIMER_HINT = 1, TIMER_DRAG, TIMER_REMEMBER, TIMER_MENU };
+enum { TIMER_HINT = 1, TIMER_DRAG, TIMER_REMEMBER, TIMER_MENU, TIMER_TREE };
 
 enum class Fit { Auto, Width, Page, None };
 
@@ -58,6 +58,8 @@ static std::vector<Anchor> g_history;  // places jumped away from, for Back
 static HWND g_tree;
 static std::vector<OutlineItem> g_outline;
 static bool g_outlineOpen, g_outlineAsked, g_outlineRestore, g_fillingTree;
+static std::vector<HTREEITEM> g_treeItems;  // as inserted: parents before their children
+static size_t g_staleItems;                 // how many of them belong to the previous contents
 static bool g_splitting;
 
 // Links
@@ -692,6 +694,48 @@ static void CloseOutline() {
     SetOutlineWidth(0);
 }
 
+// Windows takes about 0.1 ms to add or remove an entry, which would freeze the window for seconds when there are
+// many. So this works for a moment only, and a timer calls it again until all is done.
+static void FillTree() {
+    static std::vector<HTREEITEM> parents, last;
+    ULONGLONG end = GetTickCount64() + 30;
+    g_fillingTree = true;
+    SendMessageW(g_tree, WM_SETREDRAW, FALSE, 0);
+    for (; g_staleItems && GetTickCount64() < end; g_staleItems--) {
+        TreeView_DeleteItem(g_tree, g_treeItems.back());
+        g_treeItems.pop_back();
+    }
+    while (!g_staleItems && g_treeItems.size() < g_outline.size() && GetTickCount64() < end) {
+        size_t i = g_treeItems.size();
+        const OutlineItem& o = g_outline[i];
+        if (!i) {
+            parents = {TVI_ROOT};
+            last = {nullptr};
+        }
+        parents.resize(o.level + 1);
+        last.resize(o.level + 1);
+        TVINSERTSTRUCTW t{};
+        t.hParent = parents[o.level];
+        t.hInsertAfter = last[o.level] ? last[o.level] : TVI_FIRST;  // TVI_LAST would walk the list every time
+        t.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
+        t.item.pszText = const_cast<wchar_t*>(o.title.c_str());
+        t.item.lParam = i;
+        t.item.cChildren = i + 1 < g_outline.size() && g_outline[i + 1].level > o.level;
+        HTREEITEM h = TreeView_InsertItem(g_tree, &t);
+        g_treeItems.push_back(h);
+        last[o.level] = h;
+        parents.push_back(h);
+        last.push_back(nullptr);
+        // A single entry at the top is just the title: show what is in it.
+        if (i == 1 && o.level && std::count_if(g_outline.begin(), g_outline.end(), [](auto& x) { return !x.level; }) == 1)
+            TreeView_Expand(g_tree, TreeView_GetRoot(g_tree), TVE_EXPAND);
+    }
+    SendMessageW(g_tree, WM_SETREDRAW, TRUE, 0);
+    g_fillingTree = false;
+    if (g_staleItems || g_treeItems.size() < g_outline.size()) SetTimer(g_wnd, TIMER_TREE, USER_TIMER_MINIMUM, nullptr);
+    else KillTimer(g_wnd, TIMER_TREE);
+}
+
 static void OnOutline() {
     g_outline = g_eng.Outline();
     bool asked = g_outlineAsked;
@@ -708,32 +752,9 @@ static void OnOutline() {
                                  TVS_FULLROWSELECT | TVS_TRACKSELECT | TVS_INFOTIP, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
         ThemeOutline();
     }
-    g_fillingTree = true;
-    SendMessageW(g_tree, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_tree, WM_SETFONT, WPARAM(UiFont()), FALSE);
-    TreeView_DeleteAllItems(g_tree);
-    std::vector<HTREEITEM> parents{TVI_ROOT}, last{nullptr};
-    int roots = 0;
-    for (size_t i = 0; i < g_outline.size(); i++) {
-        const OutlineItem& o = g_outline[i];
-        parents.resize(o.level + 1);
-        last.resize(o.level + 1);
-        roots += !o.level;
-        TVINSERTSTRUCTW t{};
-        t.hParent = parents[o.level];
-        t.hInsertAfter = last[o.level] ? last[o.level] : TVI_FIRST;  // TVI_LAST would walk the list every time
-        t.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-        t.item.pszText = const_cast<wchar_t*>(o.title.c_str());
-        t.item.lParam = i;
-        t.item.cChildren = i + 1 < g_outline.size() && g_outline[i + 1].level > o.level;
-        HTREEITEM h = TreeView_InsertItem(g_tree, &t);
-        last[o.level] = h;
-        parents.push_back(h);
-        last.push_back(nullptr);
-    }
-    if (roots == 1) TreeView_Expand(g_tree, TreeView_GetRoot(g_tree), TVE_EXPAND);
-    SendMessageW(g_tree, WM_SETREDRAW, TRUE, 0);
-    g_fillingTree = false;
+    g_staleItems = g_treeItems.size();
+    FillTree();
     g_outlineOpen = true;
     SetOutlineWidth(Px(GetSetting(L"ContentsWidth", 260)));
     if (asked) SetFocus(g_tree);
@@ -746,6 +767,7 @@ static void ToggleOutline() {
 }
 
 static LRESULT OnTreeNotify(const NMHDR* n) {
+    if (g_staleItems) return 0;  // entries of a document that is closed by now
     if (n->code == TVN_GETINFOTIPW) {  // an entry can also open a web page; say so before the click
         auto* t = reinterpret_cast<NMTVGETINFOTIPW*>(const_cast<NMHDR*>(n));
         size_t i = size_t(t->lParam);
@@ -1642,6 +1664,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(h, nullptr, FALSE);
             } else if (wp == TIMER_MENU) {
                 AttachMenu();
+            } else if (wp == TIMER_TREE) {
+                FillTree();
             } else if (wp == TIMER_REMEMBER) {
                 KillTimer(h, TIMER_REMEMBER);
                 RememberPlace();
