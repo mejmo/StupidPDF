@@ -66,6 +66,26 @@ static size_t DomainEnd(const std::wstring& url) {
     return end == std::wstring::npos ? url.size() : end;
 }
 
+// Keeps only the fields of a mail that are harmless to fill in. Mail programs know others, which may add recipients
+// unseen or attach files. A name in any other spelling is not one of these either. Expects an encoded address.
+static std::wstring CleanMail(const std::wstring& mail) {
+    size_t at = mail.find(L'?');
+    std::wstring out = mail.substr(0, at);
+    wchar_t before = L'?';
+    while (at != std::wstring::npos) {
+        size_t end = mail.find(L'&', at + 1);
+        std::wstring field = mail.substr(at + 1, end == std::wstring::npos ? end : end - at - 1);
+        at = end;
+        bool body = StartsWith(field, L"body="), line = StartsWith(field, L"subject=") || StartsWith(field, L"cc=");
+        for (size_t i = 0; line && i + 2 < field.size(); i++)  // a line break would start another field of the mail
+            if (field[i] == '%' && field[i + 1] == '0' && wcschr(L"AaDd", field[i + 2])) line = false;
+        if (!body && !line) continue;
+        out += before + field;
+        before = L'&';
+    }
+    return out;
+}
+
 std::wstring CleanUrl(const std::wstring& raw) {
     size_t from = 0, to = raw.size();
     while (from < to && raw[from] <= 32) from++;
@@ -73,7 +93,7 @@ std::wstring CleanUrl(const std::wstring& raw) {
     if (to - from > kMaxUrl) return {};
     std::wstring url = raw.substr(from, to - from), out;
     if (StartsWith(url, L"mailto:")) {
-        out = L"mailto:" + Encode(url.substr(7));
+        out = L"mailto:" + CleanMail(Encode(url.substr(7)));
         if (DomainEnd(out) > 7 + 254) return {};
     } else if (StartsWith(url, L"http://") || StartsWith(url, L"https://")) {
         size_t start = url.find(L"://") + 3, end = DomainEnd(url);

@@ -52,6 +52,15 @@ static void Links() {
                 if (o <= 32 || o >= 127 || wcschr(L"\"\\<>^`{|}", o)) Check(false, "only plain ASCII", {wchar_t(c), o});
     IS(L"https://example.com/\x200E\x202Egpj.exe\x2069", L"https://example.com/%E2%80%8E%E2%80%AEgpj.exe%E2%81%A9");
 
+    // Mails: only a subject, a text and a copy that is visible. Names are matched in any case, but not in disguise.
+    IS(L"mailto:a@b.sk?attach=C:/x.txt&bcc=c@d.sk", L"mailto:a@b.sk");
+    IS(L"mailto:a@b.sk?ATTACH=C:/x.txt&Subject=Hi&attachment=x&CC=c@d.sk&to=e@f.sk", L"mailto:a@b.sk?Subject=Hi&CC=c@d.sk");
+    IS(L"mailto:a@b.sk?%61ttach=C:/x.txt&%73ubject=x&body=x", L"mailto:a@b.sk?body=x");
+    IS(L"mailto:a@b.sk?body=one%0D%0Atwo&subject=x%0D%0ABcc:c@d.sk&cc=c@d.sk%0abcc:e@f.sk", L"mailto:a@b.sk?body=one%0D%0Atwo");
+    IS(L"mailto:a@b.sk?subject=x\r\nBcc:c@d.sk&body=y", L"mailto:a@b.sk?body=y");
+    IS(L"mailto:a@b.sk?subject&&=x& cc=c@d.sk&subject =x&?body=x", L"mailto:a@b.sk");
+    IS(L"mailto:?subject=a%20b&body=", L"mailto:?subject=a%20b&body=");
+
     // Other schemes, and addresses whose domain is not what it seems.
     std::wstring a254(254, L'a');
     for (const std::wstring& s : std::initializer_list<std::wstring>{

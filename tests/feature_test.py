@@ -87,6 +87,28 @@ def t_contents():
         a.cmd(CMD['outline']); time.sleep(.2); assert not u.IsWindowVisible(W.HWND(t)); return f'12 entries, went to page {p}, marks what is being read'
     finally: a.kill()
 
+def t_contents_web():
+    """Entries that open a web page are marked, and show the address as soon as the mouse is there. Needs no click."""
+    def pdf(name, web):
+        o = simple(root=b'/Outlines 6 0 R'); o[6] = b'<</First 7 0 R/Last 7 0 R/Count 1>>'
+        o[7] = b'<</Title(Entry)/Parent 6 0 R%s>>' % (b'/A<</S/URI/URI(https://example.com/%s)>>' % (b'x' * 60) if web else b'/Dest[3 0 R/Fit]'); raw(name, o)
+    seen = {}
+    for name, web in (('tocpage.pdf', False), ('tocweb.pdf', True)):
+        pdf(name, web); a = start(name)
+        try:
+            a.cmd(CMD['outline']); t = wait(lambda: tree(a)); wait(lambda: u.IsWindowVisible(W.HWND(t))); time.sleep(.5)
+            r = W.RECT(); u.GetClientRect(W.HWND(t), C.byref(r)); k = dpi(a) / 96; pane = image(a, name[:-4]); full = pane.size
+            row = pane.crop((r.right - int(32 * k), int(4 * k), r.right - int(8 * k), full[1] // 4)).getcolors(1 << 16)
+            hint = lambda: sum(n for n, c in image(a, name[:-4] + '_hover').crop((r.right + int(20 * k), full[1] * 3 // 4, full[0], full[1])).getcolors(1 << 16) if c < 45)
+            was = hint(); more = 0
+            for n in range(100):  # the real mouse is elsewhere, so the address soon goes away again
+                u.PostMessageW(t, 0x200, 0, (int(15 * k) << 16) | int(60 * k)); time.sleep(.001 * (n % 10)); more = max(more, hint() - was)
+                if more > 2000: break
+            seen[web] = len(row), more > 2000
+        finally: a.kill(); a.p.wait(10); os.remove(path(name))
+    assert seen[True][0] > seen[False][0] and seen[True][1] and not seen[False][1], seen
+    return 'marked, address shown at once'
+
 def t_resume():
     forget(); a = start('book.pdf'); a.cmd(CMD['outline']); time.sleep(.5); a.cmd(CMD['zoom100']); a.cmd(CMD['right'])
     for _ in range(5): a.cmd(CMD['nextpage'])
