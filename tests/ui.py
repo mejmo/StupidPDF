@@ -64,13 +64,22 @@ def confine(process, mb, alone=False):
     assert k.SetInformationJobObject(P(job), 9, info, C.sizeof(info)) and k.AssignProcessToJobObject(P(job), P(int(process._handle))), C.GetLastError()
     return job
 
+def started(pid):
+    """When a process was started; None if it is gone or can't be asked."""
+    k.OpenProcess.restype = P; h = k.OpenProcess(0x1000, False, pid); t = (C.c_uint64 * 4)()
+    if not h: return None
+    ok = k.GetProcessTimes(P(h), C.byref(t, 0), C.byref(t, 8), C.byref(t, 16), C.byref(t, 24)); k.CloseHandle(P(h)); return t[0] if ok else None
+
 def sandboxes(pid):
-    """Process ids of what a program has started: those that are our sandbox, and any others."""
+    """Process ids of what a program has started: those that are our sandbox, and any others.
+
+    Windows uses ids again, so what was there before the program belongs to an earlier one with the same id."""
+    since = started(pid) or 0
     class PE(C.Structure): _fields_ = [('size', W.DWORD), ('usage', W.DWORD), ('pid', W.DWORD), ('heap', C.c_size_t), ('module', W.DWORD), ('threads', W.DWORD), ('parent', W.DWORD), ('pri', W.LONG), ('flags', W.DWORD), ('exe', C.c_wchar * 260)]
     k.CreateToolhelp32Snapshot.restype = P; snap = P(k.CreateToolhelp32Snapshot(2, 0)); e = PE(); e.size = C.sizeof(e); ours, others = [], []
     more = k.Process32FirstW(snap, C.byref(e))
     while more:
-        if e.parent == pid: (ours if e.exe.lower() == os.path.basename(EXE).lower() else others).append(e.pid)
+        if e.parent == pid and (started(e.pid) or since) >= since: (ours if e.exe.lower() == os.path.basename(EXE).lower() else others).append(e.pid)
         more = k.Process32NextW(snap, C.byref(e))
     k.CloseHandle(snap); return ours, others
 

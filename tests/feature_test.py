@@ -79,7 +79,7 @@ def t_contents():
     a = start('book.pdf')
     try:
         a.cmd(CMD['outline']); t = wait(lambda: tree(a)); wait(lambda: u.IsWindowVisible(W.HWND(t)))
-        n = u.SendMessageW(t, 0x1105, 0, 0); assert n == 12, n
+        wait(lambda: u.SendMessageW(t, 0x1105, 0, 0) == 12)  # they are added bit by bit
         for _ in range(2): u.PostMessageW(t, 0x100, 0x28, 0)  # Down
         wait(lambda: page(a) == 7); time.sleep(.3); image(a, 'contents'); p = page(a); assert p == 7, p
         marked = lambda: u.SendMessageW(t, 0x110A, 9, 0); was = marked()  # the entry of the page being read is marked
