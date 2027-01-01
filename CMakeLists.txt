@@ -24,3 +24,15 @@ target_compile_definitions(unit_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEA
 target_compile_options(unit_test PRIVATE /W4 /utf-8 /permissive-)
 target_link_libraries(unit_test PRIVATE shell32 normaliz)
 set_target_properties(unit_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/unittest)
+
+# Only built when asked for: cmake -B build/asan -DASAN=ON ..., then --target fuzz. See tests/fuzz.py.
+option(ASAN "Build the fuzzer with AddressSanitizer" OFF)
+add_executable(fuzz EXCLUDE_FROM_ALL tests/fuzz.cpp src/engine.cpp src/links.cpp src/ocr.cpp src/print.cpp)
+target_include_directories(fuzz PRIVATE ${PDFIUM}/include)
+target_compile_definitions(fuzz PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(fuzz PRIVATE /W4 /utf-8 /permissive- /Zi $<$<BOOL:${ASAN}>:/fsanitize=address>)
+target_link_libraries(fuzz PRIVATE ${PDFIUM}/lib/pdfium.dll.lib user32 gdi32 shell32 comdlg32 winspool normaliz advapi32 windowsapp delayimp)
+target_link_options(fuzz PRIVATE /DEBUG /INCREMENTAL:NO /STACK:8388608 /DELAYLOAD:pdfium.dll)
+set_target_properties(fuzz PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fuzz)
+add_custom_command(TARGET fuzz POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PDFIUM}/bin/pdfium.dll $<TARGET_FILE_DIR:fuzz>)

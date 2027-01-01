@@ -98,7 +98,8 @@ Run `build.ps1`. It needs the Visual Studio 2022 C++ tools, CMake and Inno Setup
 `StupidPDF.exe --bench out.txt file.pdf` appends the milliseconds from process start to the first fully drawn page, then
 quits, and `tests/compare.py` does that alternately for two builds, to see what a change costs.
 
-`build/unittest/Release/unit_test.exe` checks the code that handles untrusted data. `python tests/feature_test.py` drives the app through its features. `python tests/print_test.py` prints through the real dialog to "Microsoft Print to PDF" and checks the results
+`build/unittest/Release/unit_test.exe` checks the code that handles untrusted data. `python tests/fuzz.py fuzz.exe` opens
+thousands of damaged files with the real engine (build it with `-DASAN=ON` and `--target fuzz`). `python tests/feature_test.py` drives the app through its features. `python tests/print_test.py` prints through the real dialog to "Microsoft Print to PDF" and checks the results
 (needs `pip install pymupdf pillow`).
 
 ## Release

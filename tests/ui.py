@@ -1,5 +1,5 @@
 """Drives the real app through window messages, without taking over mouse or keyboard."""
-import ctypes as C, ctypes.wintypes as W, os, re, subprocess, time
+import contextlib, ctypes as C, ctypes.wintypes as W, os, re, subprocess, time, winreg
 from PIL import Image
 u = C.WinDLL('user32'); g = C.WinDLL('gdi32'); k = C.WinDLL('kernel32')
 P = C.c_void_p
@@ -37,6 +37,23 @@ def clip(new=None):
         u.EmptyClipboard(); b = C.create_unicode_buffer(new); h = k.GlobalAlloc(2, C.sizeof(b))
         C.memmove(k.GlobalLock(h), b, C.sizeof(b)); k.GlobalUnlock(h); u.SetClipboardData(13, h)
     u.CloseClipboard(); return r
+
+@contextlib.contextmanager
+def clean_settings():
+    """Starts from default settings, as a remembered zoom or rotation would change what the tests see. Puts the user's back."""
+    def values(k):
+        out = []
+        while True:
+            try: out.append(winreg.EnumValue(k, len(out)))
+            except OSError: return out
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r'Software\StupidPDF', 0, winreg.KEY_ALL_ACCESS) as k:
+        def clear():
+            for v in values(k): winreg.DeleteValue(k, v[0])
+        old = values(k); clear(); winreg.SetValueEx(k, 'OcrLanguage', 0, winreg.REG_SZ, 'en-US')  # the language of the test files
+        try: yield
+        finally:
+            clear()
+            for name, value, kind in old: winreg.SetValueEx(k, name, 0, kind, value)
 
 def confine(process, mb):
     """Limits the memory of a program and everything it starts, for files that try to use it all up."""

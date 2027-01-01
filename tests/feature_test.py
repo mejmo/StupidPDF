@@ -1,6 +1,6 @@
 """Drives the app through links, contents, rotation, dark mode, recent files and OCR, and checks what comes out.
 
-Changes this user's StupidPDF settings and clipboard. Output goes to build/featuretest.
+Changes this user's StupidPDF settings and clipboard, and puts them back. Don't run it twice at the same time. Output goes to build/featuretest.
 Usage: python tests/feature_test.py [case ...]
 """
 import http.server, os, subprocess, sys, threading
@@ -188,6 +188,38 @@ def t_protections():
     got['CETCOMPAT'] = any(word(e + 12) == 20 and word(word(e + 24)) & 1 for e in entries)
     assert all(got.values()), got; return ', '.join(got) + '; shadow stack ' + ('on' if stack else 'not supported on this computer')
 
+def t_active():
+    """Actions that try to run or contact something: on opening, and after a click on each. Nothing may come of them."""
+    hits = []
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(s): hits.append(s.path); s.send_response(200); s.end_headers()
+        do_POST = do_GET
+        def log_message(*_): pass
+    web = http.server.HTTPServer(('127.0.0.1', 0), H); threading.Thread(target=web.serve_forever, daemon=True).start()
+    url = b'http://127.0.0.1:%d/' % web.server_port; site = b'<</FS/URL/F(%s)>>' % url
+    acts = [b'/S/JavaScript/JS(app.launchURL\\("%s"\\))' % url, b'/S/Launch/F(made-up-program.exe)', b'/S/Launch/Win<</F(made-up-program.exe)/P(x)>>',
+            b'/S/SubmitForm/F%s' % site, b'/S/GoToR/F%s/D[0/Fit]' % site, b'/S/ImportData/F%s' % site, b'/S/URI/URI(made-up-scheme:x)', b'/S/URI/URI(file:///C:/Windows/win.ini)']
+    o = simple(root=b'/OpenAction 10 0 R/AA<</WC 10 0 R/DP 10 0 R>>/AcroForm<</Fields[]/XFA 9 0 R>>')
+    o[3] = o[3][:-2] + b'/AA<</O 10 0 R/C 10 0 R>>/Annots[%s]>>' % b' '.join(b'%d 0 R' % (20 + i) for i in range(len(acts)))
+    o[4] = b'<</Length 0/F%s>>stream\n\nendstream' % site  # the page's own content is somewhere on the web
+    o[9] = stream(b'', b'<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><script>x</script></xdp:xdp>')
+    for i, c in enumerate(acts):
+        o[10 + i] = b'<<%s%s>>' % (c, b'/Next %d 0 R' % (11 + i) if i + 1 < len(acts) else b'')
+        o[20 + i] = b'<</Type/Annot/Subtype/Link/Rect[72 %d 300 %d]/A<<%s>>>>' % (700 - i * 30, 720 - i * 30, c)
+    raw('active.pdf', o)
+    try:
+        a = start('active.pdf')
+        try:
+            a.cmd(CMD['zoom100']); a.cmd(CMD['home']); time.sleep(.3)
+            for i in range(len(acts)): click(a, at(a, 100, 800 - 710 + i * 30)); time.sleep(.1)
+            time.sleep(1); image(a, 'active')
+            ps = f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={a.p.pid}' | Measure-Object).Count"
+            children = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True).stdout.strip()
+            assert a.p.poll() is None and not hits and children == '0', (a.p.poll(), hits, children)
+        finally: a.kill(); a.p.wait(10)
+    finally: web.shutdown(); os.remove(path('active.pdf'))
+    return f'{len(acts)} kinds of actions: nothing started, nothing contacted'
+
 def t_limits():
     """Files made to use up memory or freeze the window. Runs with 1.5 GB at most; the files are deleted afterwards."""
     files = {}
@@ -224,7 +256,8 @@ if __name__ == '__main__':
     fixtures(); old = clip(); failed = 0
     cases = {k[2:]: f for k, f in list(globals().items()) if k.startswith('t_')}
     for n in sys.argv[1:] or cases:
-        try: print('ok  ', n, '-', cases[n](), flush=True)
+        try:
+            with clean_settings(): print('ok  ', n, '-', cases[n](), flush=True)
         except Exception as e: failed += 1; print('FAIL', n, '-', repr(e), flush=True)
     if old is not None: clip(old)
     sys.exit(bool(failed))

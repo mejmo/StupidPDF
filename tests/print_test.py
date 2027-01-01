@@ -106,7 +106,9 @@ if __name__ == '__main__':
     fixtures(); failed = []
     for n in sys.argv[1:] or CASES:
         args, check = CASES[n]
-        try: r = run(n, **args); ok = check(r); info = r if isinstance(r, str) else f'{len(r)} sides, {shape(r)}'
+        try:
+            with clean_settings(): r = run(n, **args)
+            ok = check(r); info = r if isinstance(r, str) else f'{len(r)} sides, {shape(r)}'
         except Exception as e: ok, info = False, repr(e)
         print('ok  ' if ok else 'FAIL', n, '-', info, flush=True)
         if not ok: failed.append(n)
