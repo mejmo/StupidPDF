@@ -66,16 +66,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'build failed' }
           python tests/fuzz.py build/fuzz/Release/fuzz.exe 45 $env:GITHUB_RUN_NUMBER
 
-      - name: Damaged files, with AddressSanitizer
-        shell: pwsh
-        run: |
-          cmake -S . -B build/asan -G 'Visual Studio 17 2022' -A x64 -DASAN=ON
-          cmake --build build/asan --config Release --target fuzz unit_test
-          if ($LASTEXITCODE) { throw 'build failed' }
-          build/asan/unittest/Release/unit_test.exe
-          if ($LASTEXITCODE) { throw 'unit tests failed' }
-          python tests/fuzz.py build/asan/fuzz/Release/fuzz.exe 45 $env:GITHUB_RUN_NUMBER
-
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -175,8 +165,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Memory errors that don't crash by themselves. On its own, as it takes a while.
+  asan:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Damaged files, with AddressSanitizer
+        shell: pwsh
+        run: |
+          pip install --quiet pymupdf pillow
+          cmake -S . -B build/asan -G 'Visual Studio 17 2022' -A x64 -DASAN=ON
+          cmake --build build/asan --config Release --target fuzz unit_test
+          if ($LASTEXITCODE) { throw 'build failed' }
+          build/asan/unittest/Release/unit_test.exe
+          if ($LASTEXITCODE) { throw "unit tests failed: $LASTEXITCODE" }
+          python tests/fuzz.py build/asan/fuzz/Release/fuzz.exe 45 $env:GITHUB_RUN_NUMBER
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-output-asan
+          path: build/fuzztest
+          if-no-files-found: ignore
+          retention-days: 7
+
   release:
-    needs: build
+    needs: [build, asan]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:

@@ -43,3 +43,14 @@ target_link_options(fuzz PRIVATE /DEBUG /INCREMENTAL:NO /STACK:8388608 /DELAYLOA
 set_target_properties(fuzz PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fuzz)
 add_custom_command(TARGET fuzz POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PDFIUM}/bin/pdfium.dll $<TARGET_FILE_DIR:fuzz>)
+
+# Newer compilers put AddressSanitizer in a DLL that is only found in their own command prompt.
+if(ASAN)
+    get_filename_component(TOOLS ${CMAKE_CXX_COMPILER} DIRECTORY)
+    if(EXISTS ${TOOLS}/clang_rt.asan_dynamic-x86_64.dll)
+        foreach(test unit_test fuzz)
+            add_custom_command(TARGET ${test} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${TOOLS}/clang_rt.asan_dynamic-x86_64.dll $<TARGET_FILE_DIR:${test}>)
+        endforeach()
+    endif()
+endif()
