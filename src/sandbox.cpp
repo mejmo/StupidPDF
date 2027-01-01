@@ -134,38 +134,39 @@ struct Access {
 // The user's desktop lets every container in, so a sandbox that starts elsewhere could still move there. So its token
 // goes without what the user gets in by: the id of the session, or being an administrator. Windows can't start a
 // program that way, which is why its first thread has the complete one until SandboxMain. Both are in the container.
-struct Tokens {
-    HANDLE process = nullptr, start = nullptr;
-    DWORD error = 0;
-    explicit Tokens([[maybe_unused]] SECURITY_CAPABILITIES& container) {
-        HANDLE user = nullptr, inside = nullptr;
-        alignas(TOKEN_GROUPS) BYTE logon[sizeof(TOKEN_GROUPS) + SECURITY_MAX_SID_SIZE], admins[SECURITY_MAX_SID_SIZE];
-        DWORD n, size = sizeof admins;
-        bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &user) &&
-                  GetTokenInformation(user, TokenLogonSid, logon, sizeof logon, &n) && CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size);
-        if (ok) {
-            SID_AND_ATTRIBUTES off[] = {{reinterpret_cast<TOKEN_GROUPS*>(logon)->Groups[0].Sid, 0}, {admins, 0}};
-            ok = CreateRestrictedToken(user, 0, DWORD(std::size(off)), off, 0, nullptr, 0, nullptr, &process);
-        }
+static HANDLE LesserToken() {
+    HANDLE user = nullptr, less = nullptr;
+    alignas(TOKEN_GROUPS) BYTE logon[sizeof(TOKEN_GROUPS) + SECURITY_MAX_SID_SIZE], admins[SECURITY_MAX_SID_SIZE];
+    DWORD n, size = sizeof admins;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &user) &&
+        GetTokenInformation(user, TokenLogonSid, logon, sizeof logon, &n) && CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size)) {
+        SID_AND_ATTRIBUTES off[] = {{reinterpret_cast<TOKEN_GROUPS*>(logon)->Groups[0].Sid, 0}, {admins, 0}};
+        if (!CreateRestrictedToken(user, 0, DWORD(std::size(off)), off, 0, nullptr, 0, nullptr, &less)) less = nullptr;
+    }
+    DWORD error = GetLastError();
+    if (user) CloseHandle(user);
+    SetLastError(error);
+    return less;
+}
+
+// The complete one, for a thread that is still suspended. Windows can only make it once there is a process in the container.
+static bool LendToken(HANDLE thread, [[maybe_unused]] SECURITY_CAPABILITIES& container) {
+    HANDLE user = nullptr, inside = nullptr, lent = nullptr;
+    bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &user);
 #ifndef SANDBOX_UNCONFINED
-        // Not in every version of the import libraries.
-        using Create = BOOL(WINAPI*)(HANDLE, PSECURITY_CAPABILITIES, PHANDLE);
-        auto create = reinterpret_cast<Create>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CreateAppContainerToken"));
-        ok = ok && create && create(user, &container, &inside);
+    // Not in every version of the import libraries.
+    using Create = BOOL(WINAPI*)(HANDLE, PSECURITY_CAPABILITIES, PHANDLE);
+    auto create = reinterpret_cast<Create>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CreateAppContainerToken"));
+    ok = ok && create && create(user, &container, &inside);
 #endif
-        ok = ok && DuplicateTokenEx(inside ? inside : user, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation, TokenImpersonation, &start);
-        if (!ok) error = GetLastError();
-        if (!ok && !error) error = ERROR_ACCESS_DENIED;
-        if (user) CloseHandle(user);
-        if (inside) CloseHandle(inside);
-    }
-    ~Tokens() {
-        if (process) CloseHandle(process);
-        if (start) CloseHandle(start);
-    }
-    Tokens(const Tokens&) = delete;
-    Tokens& operator=(const Tokens&) = delete;
-};
+    ok = ok && DuplicateTokenEx(inside ? inside : user, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation, TokenImpersonation, &lent) &&
+         SetThreadToken(&thread, lent);
+    DWORD error = GetLastError();
+    for (HANDLE h : {user, inside, lent})
+        if (h) CloseHandle(h);
+    SetLastError(error);
+    return ok;
+}
 
 // A desktop that is never shown, for all sandboxes of this process: on the user's own they could see the screen. It
 // stays until this process ends. Its name can't be guessed, as Windows would open one that exists already instead of
@@ -289,30 +290,29 @@ void Sandbox::Start() {
     if (desktop.empty()) fail();
     si.StartupInfo.lpDesktop = desktop.data();
     LockStorage(container.AppContainerSid);
-    HANDLE start = nullptr;
-    auto create = [&]() -> DWORD {
-        Tokens tokens(container);
-        if (tokens.error) return tokens.error;
-        if (!CreateProcessAsUserW(tokens.process, exe.c_str(), command.data(), &own.attributes, &own.attributes, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
-                                  environment.data(), windows, &si.StartupInfo, &pi)) return GetLastError();
-        std::swap(start, tokens.start);
-        return 0;
+    HANDLE token = LesserToken();
+    if (!token) fail();
+    auto create = [&] {
+        return CreateProcessAsUserW(token, exe.c_str(), command.data(), &own.attributes, &own.attributes, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+                                    environment.data(), windows, &si.StartupInfo, &pi);
     };
-    DWORD error = create();
+    bool ok = create();
+    DWORD error = ok ? 0 : GetLastError();
     if (error == ERROR_FILE_NOT_FOUND) {  // the first time for this user
         PSID sid = nullptr;
         if (SUCCEEDED(CreateAppContainerProfile(kProfile, L"StupidPDF", L"Reads PDFs without access to anything else", nullptr, 0, &sid))) FreeSid(sid);
         LockStorage(container.AppContainerSid);
-        error = create();
+        ok = create();
+        error = ok ? 0 : GetLastError();
     }
     DeleteProcThreadAttributeList(list);
-    if (error) fail(error);
+    CloseHandle(token);
+    if (!ok) fail(error);
     process = pi.hProcess;
     id = pi.dwProcessId;
-    bool ok = SetThreadToken(&pi.hThread, start) && ResumeThread(pi.hThread) != DWORD(-1);
+    ok = LendToken(pi.hThread, container) && ResumeThread(pi.hThread) != DWORD(-1);
     error = ok ? 0 : GetLastError();
     CloseHandle(pi.hThread);
-    CloseHandle(start);
     if (!ok) fail(error);
 #ifndef SANDBOX_UNCONFINED
     if (!InContainer(process)) fail(ERROR_ACCESS_DENIED);
@@ -430,7 +430,7 @@ int SandboxMain() {
     wchar_t name[16];
     unsigned long long numbers[3];
     if (!end || swscanf_s(end + (*end == L'"'), L" --sandbox %15ls %llu %llu %llu", name, unsigned(_countof(name)), &numbers[0], &numbers[1], &numbers[2]) != 4) return -1;
-    if (!RevertToSelf()) return 2;  // see Tokens
+    if (!RevertToSelf()) return 2;  // see LendToken
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #ifndef SANDBOX_UNCONFINED
     if (!InContainer(GetCurrentProcess()) || !CloseToOthers()) return 2;
