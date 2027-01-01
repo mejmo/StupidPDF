@@ -289,28 +289,30 @@ void Sandbox::Start() {
     if (desktop.empty()) fail();
     si.StartupInfo.lpDesktop = desktop.data();
     LockStorage(container.AppContainerSid);
-    Tokens tokens(container);
-    if (tokens.error) fail(tokens.error);
-    auto create = [&] {
-        return CreateProcessAsUserW(tokens.process, exe.c_str(), command.data(), &own.attributes, &own.attributes, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
-                              environment.data(), windows, &si.StartupInfo, &pi);
+    HANDLE start = nullptr;
+    auto create = [&]() -> DWORD {
+        Tokens tokens(container);
+        if (tokens.error) return tokens.error;
+        if (!CreateProcessAsUserW(tokens.process, exe.c_str(), command.data(), &own.attributes, &own.attributes, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+                                  environment.data(), windows, &si.StartupInfo, &pi)) return GetLastError();
+        std::swap(start, tokens.start);
+        return 0;
     };
-    bool ok = create();
-    DWORD error = ok ? 0 : GetLastError();
+    DWORD error = create();
     if (error == ERROR_FILE_NOT_FOUND) {  // the first time for this user
         PSID sid = nullptr;
         if (SUCCEEDED(CreateAppContainerProfile(kProfile, L"StupidPDF", L"Reads PDFs without access to anything else", nullptr, 0, &sid))) FreeSid(sid);
         LockStorage(container.AppContainerSid);
-        ok = create();
-        error = ok ? 0 : GetLastError();
+        error = create();
     }
     DeleteProcThreadAttributeList(list);
-    if (!ok) fail(error);
+    if (error) fail(error);
     process = pi.hProcess;
     id = pi.dwProcessId;
-    ok = SetThreadToken(&pi.hThread, tokens.start) && ResumeThread(pi.hThread) != DWORD(-1);
+    bool ok = SetThreadToken(&pi.hThread, start) && ResumeThread(pi.hThread) != DWORD(-1);
     error = ok ? 0 : GetLastError();
     CloseHandle(pi.hThread);
+    CloseHandle(start);
     if (!ok) fail(error);
 #ifndef SANDBOX_UNCONFINED
     if (!InContainer(process)) fail(ERROR_ACCESS_DENIED);
