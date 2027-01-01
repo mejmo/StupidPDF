@@ -8,6 +8,7 @@
 #include <string>
 #include "../src/links.h"
 #include "../src/sandbox.h"
+#include "../src/update.h"
 
 static int failed;
 static void Check(bool ok, const char* what, const std::wstring& got = {}) {
@@ -237,10 +238,22 @@ static void Confinement() {
     DeleteFileW(file);
 }
 
+// The answer to "is there a newer version" comes from the network.
+static void Versions() {
+    const std::wstring at = L"https://github.com/mejmo/StupidPDF/releases/tag/v";
+    Check(ParseRelease(at + L"1.4.0") == 1004000 && VersionName(1004000) == L"1.4.0", "a release");
+    Check(ParseVersion(L"1.10.0") > ParseVersion(L"1.9.9") && ParseVersion(L"2.0.0") > ParseVersion(L"1.999.999"), "order");
+    for (const std::wstring& s : std::initializer_list<std::wstring>{L"", at, at + L"1", at + L"1.4", at + L"1.4.", at + L"1..0", at + L"1.4.0.1", at + L"1.4.0-beta",
+             at + L"1.4.0/", at + L"1.4.0 ", at + L"-1.4.0", at + L"1.4.9999", at + L"99999999999.0.0", L"http" + at.substr(5) + L"1.4.0",
+             L"https://github.com.evil.com/mejmo/StupidPDF/releases/tag/v1.4.0", L"https://github.com/other/StupidPDF/releases/tag/v9.0.0"})
+        Check(!ParseRelease(s), "not a release", s);
+}
+
 int main() {
     if (int r = SandboxMain(); r >= 0) return r;
     Links();
     Protocol();
+    Versions();
 #ifndef SANDBOX_UNCONFINED
     Confinement();
 #endif

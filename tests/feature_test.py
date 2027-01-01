@@ -187,6 +187,31 @@ def t_toolbar():
         return 'buttons, both menus, Alt, names off, narrow window'
     finally: a.kill()
 
+def setting(name, value=None):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\StupidPDF', 0, winreg.KEY_ALL_ACCESS) as k:
+        if value is not None: return winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, value)
+        try: return winreg.QueryValueEx(k, name)[0]
+        except OSError: return None
+
+def t_update():
+    """Asks GitHub for real, and pretends that a much newer version is known."""
+    def top(a):  # the first entry of the menu
+        a.cmd(213); u.PostMessageW(a.h, 0x111, 239, 0); p = wait(lambda: popup(a)); b = C.create_unicode_buffer(99); u.GetMenuStringW.argtypes = [W.HMENU, C.c_uint, W.LPWSTR, C.c_int, C.c_uint]
+        u.GetMenuStringW(u.SendMessageW(W.HWND(p[0]), 0x1E1, 0, 0), 0, b, 99, 0x400); u.PostMessageW(a.h, 0x1F, 0, 0); wait(lambda: not popup(a)); return b.value
+    a = start('book.pdf')
+    try:
+        assert 'Open' in top(a); time.sleep(3.5); assert setting('LatestVersion') is None, 'asked although it is turned off'
+        a.cmd(242); latest = wait(lambda: setting('LatestVersion'), 30); assert latest >= 1002000, latest; time.sleep(.3); image(a, 'update_checked')
+    finally: a.kill()
+    days = int(time.time() // 86400) + 134774; setting('AutoUpdate', 1); setting('LatestVersion', 9008007); setting('UpdateChecked', days)
+    a = start('book.pdf')
+    try:
+        time.sleep(3.5); assert 'Update to 9.8.7' in top(a), top(a); a.shot(path('update_available.png'), True); assert setting('LatestVersion') == 9008007, 'asked twice a day'
+    finally: a.kill()
+    setting('UpdateChecked', days - 1); a = start('book.pdf')
+    try: wait(lambda: setting('LatestVersion') == latest, 30); assert setting('UpdateChecked') == days; assert 'Update' not in top(a) or latest > 1004000; return f'GitHub has {latest}; once a day, can be turned off'
+    finally: a.kill()
+
 def t_fullscreen():
     a = start('book.pdf')
     try:

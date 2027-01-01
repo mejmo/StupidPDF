@@ -175,6 +175,10 @@ static void DrawItem(HDC dc, DWORD* bits, int bw, int bh, int i, const Colors& c
     SelectObject(dc, g_icons);
     DrawTextW(dc, icon, 1, &top, f);
     DrawTextW(dc, icon, 1, &top, f);
+    if (k.id == ID_MENU && g_state.update) {
+        int x = (r.left + r.right) / 2 + Px(9), y = (top.top + top.bottom) / 2 - Px(12);
+        FillRound(bits, bw, bh, {x, y, x + Px(8), y + Px(8)}, Px(4), c.accent);
+    }
     if (!g_labels) return;
     if (on && !alert) SetTextColor(dc, c.label);
     RECT name{r.left - Px(4), r.top + Px(31), r.right + Px(4), r.bottom - Px(2)};

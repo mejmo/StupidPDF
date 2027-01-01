@@ -50,6 +50,7 @@ def clean_settings():
         def clear():
             for v in values(k): winreg.DeleteValue(k, v[0])
         old = values(k); clear(); winreg.SetValueEx(k, 'OcrLanguage', 0, winreg.REG_SZ, 'en-US')  # the language of the test files
+        winreg.SetValueEx(k, 'AutoUpdate', 0, winreg.REG_DWORD, 0)  # no network unless a test is about it
         try: yield
         finally:
             clear()

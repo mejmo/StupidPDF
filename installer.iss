@@ -1,6 +1,6 @@
 ; Built by build.ps1. Installs for the current user, so no administrator rights are needed.
 #define App "StupidPDF"
-#define Version "1.3.0"
+#define Version "1.4.0"
 
 [Setup]
 AppId={{7C0B5E52-5B0C-4D0B-9B52-0E6C6B1F7A31}

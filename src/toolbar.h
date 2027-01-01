@@ -7,6 +7,7 @@ struct BarState {
     int page = 0, pages = 0;  // pages 0: no document
     int zoom = 100;
     bool contents = false, fitWidth = false, search = false, dark = false;
+    bool update = false;  // there is something new in the menu
     bool noText = false;  // the page is only a picture: point out OCR
     bool operator==(const BarState&) const = default;
 };

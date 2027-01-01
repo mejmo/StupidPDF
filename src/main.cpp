@@ -17,6 +17,7 @@
 #include "settings.h"
 #include "theme.h"
 #include "toolbar.h"
+#include "update.h"
 
 using std::max;
 using std::min;
@@ -25,7 +26,9 @@ static const wchar_t kApp[] = L"StupidPDF";
 static const COLORREF kBackground = RGB(82, 86, 89), kDarkBackground = RGB(46, 47, 50);
 static const double kMaxWhole = 16e6;  // pages with more pixels than this are kept blurry + a sharp visible part
 static const double kMinZoom = 0.1, kMaxZoom = 32;
-enum { TIMER_HINT = 1, TIMER_DRAG, TIMER_REMEMBER, TIMER_BAR, TIMER_TREE };
+enum { TIMER_HINT = 1, TIMER_DRAG, TIMER_REMEMBER, TIMER_BAR, TIMER_TREE, TIMER_UPDATE };
+
+static const UINT WM_UPDATE = WM_APP + 100;  // wParam: latest version or 0, lParam: asked for by hand
 
 enum class Fit { Auto, Width, Page, None };
 
@@ -34,6 +37,7 @@ static HWND g_wnd;
 static HMENU g_menu;
 static bool g_dark;
 static bool g_labels = true;    // names under the icons of the toolbar
+static int g_update;            // a newer version that is available
 static bool g_barWaits = true;  // the toolbar is still empty
 static Engine g_eng;
 static std::wstring g_path, g_message, g_hint;
@@ -301,6 +305,7 @@ static void UpdateBar() {
     BarState s;
     s.pages = PageCount();
     s.dark = g_dark;
+    s.update = g_update != 0;
     if (s.pages) {
         int page = CurrentPage();
         auto layer = g_eng.Text(page);
@@ -321,6 +326,7 @@ static void FillBar() {
     g_barWaits = false;
     BarStart();
     UpdateBar();
+    if (g_bench.empty()) SetTimer(g_wnd, TIMER_UPDATE, 3000, nullptr);  // no hurry
 }
 
 // ---- hint shown at the bottom of the window ----
@@ -330,6 +336,43 @@ static void ShowHint(std::wstring s, int ms = 3500) {
     KillTimer(g_wnd, TIMER_HINT);
     if (ms) SetTimer(g_wnd, TIMER_HINT, ms, nullptr);
     InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+// ---- updates ----
+
+static int Today() {
+    FILETIME t;
+    GetSystemTimeAsFileTime(&t);
+    return int((ULONGLONG(t.dwHighDateTime) << 32 | t.dwLowDateTime) / 864000000000ULL);
+}
+
+static void NoteVersion(int latest) {
+    g_update = latest > ParseVersion(TEXT(VERSION_TEXT)) ? latest : 0;
+    UpdateBar();
+}
+
+// Once a day at most, and only while reading anyway. The answer is kept, so that the mark in the menu stays.
+static void CheckDaily() {
+    KillTimer(g_wnd, TIMER_UPDATE);
+    if (!GetSetting(L"AutoUpdate", 1)) return;
+    NoteVersion(GetSetting(L"LatestVersion", 0));
+    if (GetSetting(L"UpdateChecked", 0) != Today()) AskForUpdate(g_wnd, WM_UPDATE, 0);
+}
+
+static void OnUpdate(int latest, bool byHand) {
+    if (!latest) {
+        if (byHand) ShowHint(L"Could not reach GitHub to check for updates.");
+        return;
+    }
+    SetSetting(L"UpdateChecked", Today());
+    SetSetting(L"LatestVersion", latest);
+    NoteVersion(latest);
+    if (!g_update) {
+        if (byHand) ShowHint(L"You have the latest version.");
+    } else if (byHand || GetSetting(L"UpdateTold", 0) != latest) {  // say it once; the mark in the menu stays
+        SetSetting(L"UpdateTold", latest);
+        ShowHint(L"StupidPDF " + VersionName(latest) + L" is available. You can get it from the menu.", 8000);
+    }
 }
 
 // ---- text selection ----
@@ -1365,6 +1408,18 @@ static void Command(int id) {
             SetWindowPos(g_wnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             return;
         case ID_MENU: DropDown(id); return;
+        case ID_UPDATE: ShellExecuteW(g_wnd, L"open", kReleasePage, nullptr, nullptr, SW_SHOWNORMAL); return;
+        case ID_CHECKUPDATE:
+            ShowHint(L"Checking for updates\x2026", 0);
+            AskForUpdate(g_wnd, WM_UPDATE, 1);
+            return;
+        case ID_AUTOUPDATE: {
+            bool on = !GetSetting(L"AutoUpdate", 1);
+            SetSetting(L"AutoUpdate", on);
+            if (on) CheckDaily();
+            else NoteVersion(0);
+            return;
+        }
         case ID_KEYS:
             MessageBoxW(g_wnd,
                         L"Ctrl+O\tOpen\nCtrl+P\tPrint\nF5\tReload the file\nCtrl+W\tClose\n\n"
@@ -1513,6 +1568,10 @@ static void PrepareMenu(HMENU m) {
             AppendMenuW(m, MF_STRING, ID_CLEARRECENT, L"&Clear this list");
         }
     }
+    if (m == g_menu) {
+        DeleteMenu(m, ID_UPDATE, MF_BYCOMMAND);
+        if (g_update) InsertMenuW(m, 0, MF_BYPOSITION | MF_STRING, ID_UPDATE, (L"&Update to " + VersionName(g_update) + L"\x2026").c_str());
+    }
     bool doc = PageCount() > 0;
     for (int i = 0, n = GetMenuItemCount(m); i < n; i++) {
         int id = int(GetMenuItemID(m, i));
@@ -1522,6 +1581,8 @@ static void PrepareMenu(HMENU m) {
             case ID_RELOAD: on = !g_path.empty(); break;
             case ID_DARK: on = true; check = g_dark; break;
             case ID_LABELS: on = true; check = g_labels; break;
+            case ID_UPDATE: case ID_CHECKUPDATE: on = true; break;
+            case ID_AUTOUPDATE: on = true; check = GetSetting(L"AutoUpdate", 1) != 0; break;
             case ID_COPY: on = HasSelection(); break;
             case ID_BACK: on = doc && !g_history.empty(); break;
             case ID_OUTLINE: check = g_outlineOpen; break;
@@ -1825,6 +1886,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(h, nullptr, FALSE);
             } else if (wp == TIMER_BAR) {
                 FillBar();
+            } else if (wp == TIMER_UPDATE) {
+                CheckDaily();
             } else if (wp == TIMER_TREE) {
                 FillTree();
             } else if (wp == TIMER_REMEMBER) {
@@ -1866,6 +1929,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_UPDATE: OnUpdate(int(wp), lp != 0); return 0;
         case WM_ENG_OPENED: OnOpened(OpenResult(wp)); return 0;
         case WM_ENG_SIZES: {
             if (!PageCount()) return 0;

@@ -62,6 +62,9 @@
 #define ID_ZOOMMENU 238
 #define ID_MENU 239
 #define ID_CLOSEFIND 240
+#define ID_UPDATE 241
+#define ID_CHECKUPDATE 242
+#define ID_AUTOUPDATE 243
 #define ID_RECENT 400  // + index of the file
 
-#define VERSION_TEXT "1.3.0"
+#define VERSION_TEXT "1.4.0"

@@ -31,6 +31,7 @@ Actions builds, tests and signs it, and attaches the installer to the Release.
 - `src/sandbox.cpp`, `src/protocol.cpp`: starts this program a second time in an AppContainer and talks to it through shared
   memory. Replies are copied, then checked.
 - `src/pdf.cpp`: everything that uses PDFium. Runs in the sandbox only.
+- `src/update.cpp`: asks GitHub for the latest version, a few seconds after the first page is shown.
 - `src/links.cpp`: cleans addresses found in PDFs before they are shown or opened.
 - `src/print.cpp`: Windows' Print dialog extended with layout options; sheets are laid out here, so they
   work with any printer.
@@ -53,6 +54,9 @@ Pages are printed as pictures of up to 600 dpi, as page descriptions from the sa
 selected in a PDF that was made by printing; it couldn't before either, when letters were sent as outlines.
 
 Links open only if they are web or mail addresses, in the exact form shown while the mouse is over them.
+
+The only connection the program makes by itself is the check for a new version: one HTTPS request to github.com without cookies. Only
+a version number is read from the answer, and the button opens a fixed address. Updates are never downloaded or run.
 
 ## Website
 

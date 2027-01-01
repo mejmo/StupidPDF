@@ -57,6 +57,9 @@ reboot is slower. [How it is measured](tests/bench.py)</sub>
 
 Get the installer from [Releases](https://github.com/mejmo/StupidPDF/releases/latest). It is 5 MB and needs no administrator rights.
 
+Once a day at most, StupidPDF asks GitHub for the number of the latest version, and puts a dot on the menu if there is a newer one.
+Nothing about you or your files is sent, and nothing is downloaded by itself. Turn it off in Menu > Help.
+
 <details>
 <summary><b>Keyboard shortcuts</b> (F1 in the program)</summary>
 
