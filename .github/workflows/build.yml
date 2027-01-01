@@ -135,6 +135,34 @@ jobs:
             if ($s.Status -ne 'Valid') { throw "$($f.Name) is not signed properly" }
           }
 
+      - name: Install over an older version, open a PDF, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run($file, $arguments, $seconds = 90) {
+            $p = Start-Process $file $arguments -PassThru
+            if (-not $p.WaitForExit($seconds * 1000)) { throw "$file did not finish" }
+            if ($p.ExitCode) { throw "$file ended with $($p.ExitCode)" }
+          }
+          $quiet = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          $app = "$env:LOCALAPPDATA\Programs\StupidPDF"
+          Invoke-WebRequest https://github.com/mejmo/StupidPDF/releases/download/v1.2.0/StupidPDF-Setup-1.2.0.exe -OutFile $env:RUNNER_TEMP\old.exe
+          Run $env:RUNNER_TEMP\old.exe $quiet
+          "Before: $((Get-Item $app\StupidPDF.exe).VersionInfo.FileVersion)"
+          Run (Get-Item dist\*.exe).FullName $quiet
+          $v = (Select-String -Path installer.iss -Pattern '#define Version "(.+)"').Matches[0].Groups[1].Value
+          $now = (Get-Item $app\StupidPDF.exe).VersionInfo.FileVersion
+          "After: $now"
+          if ($now -ne $v) { throw "Installed $now instead of $v" }
+          foreach ($f in 'pdfium.dll', 'licenses\StupidPDF.txt', 'licenses\NOTICE.txt') { if (-not (Test-Path $app\$f)) { throw "$f is missing" } }
+          Run $app\StupidPDF.exe '--bench', "$env:RUNNER_TEMP\bench.txt", "$PWD\build\featuretest\book.pdf"
+          "Opened a PDF in $(Get-Content $env:RUNNER_TEMP\bench.txt) ms"
+          Run $app\unins000.exe $quiet
+          for ($i = 0; (Test-Path $app\StupidPDF.exe) -and $i -lt 60; $i++) { Start-Sleep 1 }  # it goes on in a copy of itself
+          Start-Sleep 2
+          foreach ($left in $app, 'HKCU:\Software\StupidPDF', 'HKCU:\Software\Classes\StupidPDF.Document') { if (Test-Path $left) { throw "$left was left behind" } }
+          'Uninstalled completely'
+
       - name: Note an unsigned release
         if: env.SIGN != 'true' && startsWith(github.ref, 'refs/tags/')
         shell: pwsh
