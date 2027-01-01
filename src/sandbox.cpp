@@ -430,11 +430,12 @@ int SandboxMain() {
     wchar_t name[16];
     unsigned long long numbers[3];
     if (!end || swscanf_s(end + (*end == L'"'), L" --sandbox %15ls %llu %llu %llu", name, unsigned(_countof(name)), &numbers[0], &numbers[1], &numbers[2]) != 4) return -1;
-    if (!RevertToSelf()) return 2;  // see LendToken
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #ifndef SANDBOX_UNCONFINED
     if (!InContainer(GetCurrentProcess()) || !CloseToOthers()) return 2;
 #endif
+    // See LendToken. Not before the above: for an administrator, what remains can't open the process's own token.
+    if (!RevertToSelf()) return 2;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     HANDLE handles[3];
     for (int i = 0; i < 3; i++) handles[i] = reinterpret_cast<HANDLE>(numbers[i]);
