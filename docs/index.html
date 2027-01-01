@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StupidPDF – a PDF viewer that opens in 60 milliseconds</title>
+<meta name="description" content="A small, fast PDF viewer for Windows. Search, copy, OCR, print. No accounts, no editing. Free and open source.">
+<meta property="og:title" content="StupidPDF">
+<meta property="og:description" content="A PDF viewer for Windows that opens in about 60 milliseconds.">
+<meta property="og:image" content="https://mejmo.github.io/StupidPDF/screenshot-light.png">
+<link rel="icon" href="icon.svg">
+<script>
+  // Before anything is painted, so that the page doesn't flash.
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+</script>
+<style>
+  :root {
+    --desk: #525659; --bar: #fff; --sheet: #fff; --ink: #1b1c1f; --soft: #565a62; --line: #d9dce1; --hover: #eceef2; --on: #dee1e7;
+    --red: #c8272b; --track: #eceef2; --shade: 0 1px 2px #0003, 0 12px 32px #0003;
+    --text: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  }
+  [data-theme=dark] {
+    --desk: #2e2f32; --bar: #202124; --sheet: #181818; --ink: #f0f0f1; --soft: #b0b4bb; --line: #3b3d42; --hover: #34363a; --on: #44464c;
+    --red: #ff8a84; --track: #2a2b2e; --shade: 0 1px 2px #0006, 0 12px 32px #0006;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; margin: 0 }
+  html { scroll-behavior: smooth; scroll-padding-top: 84px }
+  body { background: var(--desk); color: var(--ink); font: 17px/1.6 var(--text) }
+  a { color: inherit }
+  :focus-visible { outline: 3px solid #4c9ffe; outline-offset: 2px }
+  svg.i { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+
+  /* The toolbar, as in the program */
+  .bar { position: sticky; top: 0; z-index: 5; background: var(--bar); border-bottom: 1px solid var(--line) }
+  .bar nav { display: flex; align-items: center; gap: 2px; padding: 5px 8px; max-width: 1180px; margin: auto }
+  .b { min-width: 64px; height: 54px; padding: 0 8px; border: 0; border-radius: 7px; background: none; color: inherit; font: 12px/1 var(--text); cursor: pointer;
+       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; text-decoration: none }
+  .b span { color: var(--soft) }
+  .b:hover { background: var(--hover) }
+  .b[aria-current] { background: var(--on) }
+  .b.get, .b.get span { color: var(--red) }
+  .sep { width: 1px; height: 34px; background: var(--line); margin: 0 7px }
+  .count { display: flex; align-items: center; gap: 7px; font-size: 14px; padding: 0 6px; font-variant-numeric: tabular-nums; white-space: nowrap }
+  .count b { font-weight: 400; border: 1px solid var(--soft); border-radius: 5px; min-width: 30px; height: 28px; display: grid; place-items: center }
+  .push { flex: 1 }
+
+  /* Sheets of paper */
+  main { padding: 14px 14px 40px; display: grid; gap: 14px; justify-items: center }
+  section { background: var(--sheet); width: 100%; max-width: 980px; padding: clamp(40px, 8vw, 92px) clamp(22px, 8vw, 92px); box-shadow: var(--shade) }
+  h1, h2 { font-family: var(--display); font-weight: 700; letter-spacing: -.028em; text-wrap: balance }
+  h1 { font-size: clamp(42px, 8.2vw, 84px); line-height: 1 }
+  h2 { font-size: clamp(30px, 4.6vw, 46px); line-height: 1.08; margin-bottom: 18px }
+  h3 { font-size: 18px; line-height: 1.3; margin-bottom: 4px }
+  p { max-width: 62ch; text-wrap: pretty }
+  .lead { font-size: clamp(18px, 2.2vw, 21px); color: var(--soft); line-height: 1.5 }
+  .soft { color: var(--soft) }
+  small { font-size: 14px; color: var(--soft); line-height: 1.5; display: block }
+
+  .cover { padding-bottom: clamp(28px, 5vw, 56px) }
+  .cover .face { width: clamp(64px, 9vw, 92px); display: block; margin: 0 0 26px -8px }
+  .cover .lead { margin: 22px 0 30px }
+  .act { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px }
+  .go { background: #d32f34; color: #fff; text-decoration: none; font-weight: 600; padding: 13px 24px; border-radius: 8px }
+  .go:hover { background: #b6262b }
+  .shot { margin: 46px 0 0 }
+  .window { position: relative; aspect-ratio: 1972 / 1485; border-radius: 10px; overflow: hidden; background: var(--on); box-shadow: 0 0 0 1px var(--line), 0 18px 50px #0003 }
+  .window img { width: 100%; height: 100%; display: block }
+  .window.shut img { visibility: hidden }
+  .replay { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 18px; font-size: 15px; color: var(--soft) }
+  .replay button { font: 600 15px var(--text); color: var(--ink); background: none; border: 1px solid var(--soft); border-radius: 7px; padding: 8px 14px; cursor: pointer }
+  .replay button:hover { background: var(--hover) }
+  [data-theme=light] .d, [data-theme=dark] .l { display: none !important }
+
+  .times { margin: 34px 0 26px; display: grid; gap: 15px; padding: 0; list-style: none }
+  .times li { display: grid; grid-template-columns: minmax(0, 15em) 1fr; gap: 2px 20px; align-items: center }
+  .times .v { display: flex; align-items: center; gap: 12px; white-space: nowrap; font-weight: 600; font-variant-numeric: tabular-nums }
+  .times i { height: 20px; width: calc(var(--ms) / 800 * 82%); background: #e5383b; border-radius: 3px; flex: none }
+  .times small { display: block }
+
+  .list { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 30px 52px; margin-top: 38px }
+  .list p { color: var(--soft); font-size: 16px }
+  .never { margin-top: 48px; padding-top: 30px; border-top: 1px solid var(--line) }
+  .never s { text-decoration-color: #e5383b; text-decoration-thickness: 2px }
+  .never p { font-family: var(--display); font-size: clamp(20px, 3vw, 27px); line-height: 1.5; max-width: none; color: var(--soft) }
+
+  .box { margin: 36px 0; display: grid; grid-template-columns: 1fr 1.25fr; gap: 14px }
+  .box > div { border: 1px solid var(--line); border-radius: 10px; padding: 22px 24px }
+  .box .in { border: 2px dashed #e5383b }
+  .box ul { padding: 0; list-style: none; margin-top: 10px; font-size: 16px; color: var(--soft) }
+  .box li { padding-left: 24px; position: relative }
+  .box li::before { position: absolute; left: 0; content: "✓" }
+  .box .no::before { content: "✕"; color: var(--red) }
+
+  .keys { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0 52px; margin: 30px 0 0; font-size: 16px }
+  .keys div { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 9px 0; border-bottom: 1px solid var(--line) }
+  kbd { font: 14px var(--text); color: var(--soft); white-space: nowrap }
+  .end { margin-top: 52px }
+  footer { color: #e4e6e9; font-size: 14px; text-align: center; padding: 0 20px 36px }
+
+  @media (max-width: 860px) { .wide { display: none !important } }
+  @media (max-width: 560px) {
+    .b { min-width: 54px; padding: 0 4px } .sep { margin: 0 2px } .narrow { display: none !important }
+    main { padding: 8px 8px 30px; gap: 8px }
+    .times li, .box { grid-template-columns: 1fr }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
+</style>
+</head>
+<body>
+<header class="bar">
+  <nav aria-label="Main">
+    <a class="b" href="#cover"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4"/></svg><span>Start</span></a>
+    <a class="b" href="#speed"><svg class="i" viewBox="0 0 24 24"><path d="M4 18a9 9 0 1 1 16 0M12 14l4-5"/></svg><span>Speed</span></a>
+    <a class="b" href="#features"><svg class="i" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><span>Features</span></a>
+    <a class="b narrow" href="#safety"><svg class="i" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/></svg><span>Safety</span></a>
+    <a class="b narrow" href="#keys"><svg class="i" viewBox="0 0 24 24"><path d="M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M8 14h8"/></svg><span>Keys</span></a>
+    <i class="sep wide"></i>
+    <div class="count wide" aria-hidden="true"><b id="now">1</b> / 5</div>
+    <div class="push"></div>
+    <button class="b" id="theme"><svg class="i l" viewBox="0 0 24 24"><path d="M19 14.5A8 8 0 0 1 9.500 5 8 8 0 1 0 19 14.500z"/></svg><svg class="i d" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v1.500M12 19.500V21M3 12h1.500M19.500 12H21M5.600 5.600l1.100 1.100M17.300 17.300l1.100 1.100M5.600 18.400l1.100-1.100M17.300 6.700l1.100-1.100"/></svg><span class="l">Dark</span><span class="d">Light</span></button>
+    <a class="b wide" href="https://github.com/mejmo/StupidPDF"><svg class="i" viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg><span>Source</span></a>
+    <i class="sep narrow"></i>
+    <a class="b get" href="https://github.com/mejmo/StupidPDF/releases/latest"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v11M7 10.500l5 5 5-5M5 20h14"/></svg><span>Download</span></a>
+  </nav>
+</header>
+
+<main>
+  <section class="cover" id="cover">
+    <img class="face" src="icon.svg" alt="">
+    <h1>It opens PDFs. Immediately.</h1>
+    <p class="lead">StupidPDF is a PDF viewer for Windows. About 60 milliseconds after you start it, the first page is on the screen.</p>
+    <div class="act">
+      <a class="go" href="https://github.com/mejmo/StupidPDF/releases/latest">Download for Windows</a>
+      <small>Free, 5 MB, Windows 10 and 11.<br>No administrator rights needed.</small>
+    </div>
+    <div class="shot">
+      <div class="window" id="window">
+        <img class="l" src="screenshot-light.png" width="1972" height="1485" alt="StupidPDF with a document open: a toolbar on top, the table of contents on the left, the page on the right">
+        <img class="d" src="screenshot-dark.png" width="1972" height="1485" alt="StupidPDF in dark mode: the page is dark, its picture keeps its colors">
+      </div>
+      <div class="replay"><button id="play">Open it again</button><span id="said" role="status">This is how long 60 milliseconds take.</span></div>
+    </div>
+  </section>
+
+  <section id="speed">
+    <h2>A thousand pages open as fast as twenty</h2>
+    <p class="lead">Time from starting the program until the first page is fully drawn.</p>
+    <ul class="times">
+      <li><div>Text<small>20 pages</small></div><div class="v"><i style="--ms:61"></i>61 ms</div></li>
+      <li><div>Book<small>1,000 pages</small></div><div class="v"><i style="--ms:62"></i>62 ms</div></li>
+      <li><div>Form<small>60 filled-in fields</small></div><div class="v"><i style="--ms:56"></i>56 ms</div></li>
+      <li><div>Color scan<small>300 dpi, 10 pages</small></div><div class="v"><i style="--ms:159"></i>159 ms</div></li>
+      <li><div>A1 drawing<small>20,000 lines</small></div><div class="v"><i style="--ms:176"></i>176 ms</div></li>
+      <li><div>Photos<small>two of 24 megapixels on each page</small></div><div class="v"><i style="--ms:562"></i>562 ms</div></li>
+    </ul>
+    <small>Median of 10 starts on a Core i9-13900K with Windows 11, files already in the disk cache. The first start after a reboot is slower. <a href="https://github.com/mejmo/StupidPDF/blob/main/tests/bench.py">How it is measured</a></small>
+  </section>
+
+  <section id="features">
+    <h2>Everything for reading</h2>
+    <div class="list">
+      <div><h3>Find and copy</h3><p>Search ignores case, accents and line breaks. Select text and copy it, as anywhere else.</p></div>
+      <div><h3>Read scans</h3><p>Turns pictures of text into text you can search and copy. It works offline, and the button turns red when a page needs it.</p></div>
+      <div><h3>Continue where you stopped</h3><p>Every file opens at the same place, zoom and rotation as you left it.</p></div>
+      <div><h3>Jump around</h3><p>Table of contents, links, and a Back key for when you followed one too many.</p></div>
+      <div><h3>Print what you need</h3><p>Single pages or ranges, several to a sheet, in color or grayscale, on any paper.</p></div>
+      <div><h3>Read at night</h3><p>Dark mode turns the pages dark and leaves the photos as they are.</p></div>
+    </div>
+    <div class="never">
+      <h3>What it will never ask you to do</h3>
+      <p><s>Sign in</s>, <s>start a trial</s>, <s>try the assistant</s>, <s>upload to the cloud</s>, <s>edit this PDF</s>, <s>rate the app</s>.</p>
+    </div>
+  </section>
+
+  <section id="safety">
+    <h2>A bad PDF has nowhere to go</h2>
+    <p class="lead">Files from strangers can be made to attack the program that opens them. So StupidPDF reads them in a separate process that Windows keeps locked up.</p>
+    <div class="box">
+      <div class="in"><h3>Inside the sandbox</h3><ul><li>The one file you opened</li><li class="no">Your other files</li><li class="no">The network</li><li class="no">The clipboard</li><li class="no">Other programs</li></ul></div>
+      <div><h3>And around it</h3><ul><li>JavaScript in PDFs never runs</li><li>Links show their real address before you click, and open only the web or mail</li><li>A page that takes forever is given up</li><li>If a file crashes the sandbox, the window stays</li></ul></div>
+    </div>
+    <small>No sandbox is perfect. <a href="https://github.com/mejmo/StupidPDF/blob/main/DEVELOPMENT.md#security">What it does and doesn’t protect</a></small>
+  </section>
+
+  <section id="keys">
+    <h2>Keys worth knowing</h2>
+    <div class="keys">
+      <div>Find <kbd>Ctrl + F</kbd></div><div>Go to page <kbd>Ctrl + G</kbd></div>
+      <div>Table of contents <kbd>F9</kbd></div><div>Back after a link <kbd>Alt + ←</kbd></div>
+      <div>Zoom <kbd>Ctrl + wheel</kbd></div><div>Fit width, fit page <kbd>Ctrl + 1, 2</kbd></div>
+      <div>Recognize text <kbd>Ctrl + R</kbd></div><div>Rotate <kbd>Ctrl + ← →</kbd></div>
+      <div>Dark mode <kbd>Ctrl + D</kbd></div><div>All the others <kbd>F1</kbd></div>
+    </div>
+    <div class="act end">
+      <a class="go" href="https://github.com/mejmo/StupidPDF/releases/latest">Download for Windows</a>
+      <a href="https://github.com/mejmo/StupidPDF">Source code on GitHub</a>
+    </div>
+  </section>
+</main>
+<footer>© 2027 DevelMagic s.r.o. Apache License 2.0. Built with PDFium.</footer>
+
+<script>
+  const root = document.documentElement, $ = id => document.getElementById(id);
+  $('theme').onclick = () => root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+
+  // Closes the window for a moment, then opens it after as long as the program takes.
+  $('play').onclick = () => {
+    const w = $('window'), b = $('play');
+    b.disabled = true;
+    w.classList.add('shut');
+    $('said').textContent = 'Closed. Starting\u2026';
+    setTimeout(() => {
+      const from = performance.now();
+      $('said').textContent = 'Go!';
+      const frame = now => {
+        if (now - from < 60) return requestAnimationFrame(frame);
+        w.classList.remove('shut');
+        $('said').textContent = 'That was 60 milliseconds.';
+        b.disabled = false;
+      };
+      requestAnimationFrame(frame);
+    }, 900);
+  };
+
+  // The page number and the pressed button follow the scrolling.
+  const sheets = [...document.querySelectorAll('section')];
+  const follow = () => {
+    let n = sheets.findLastIndex(s => s.getBoundingClientRect().top < innerHeight / 3);
+    if (scrollY + innerHeight >= root.scrollHeight - 2) n = sheets.length - 1;
+    n = Math.max(0, n);
+    $('now').textContent = n + 1;
+    for (const a of document.querySelectorAll('nav a[href^="#"]'))
+      a.hash === '#' + sheets[n].id ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current');
+  };
+  addEventListener('scroll', follow, { passive: true });
+  addEventListener('resize', follow);
+  follow();
+</script>
+</body>
+</html>
