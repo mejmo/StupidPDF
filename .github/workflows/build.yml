@@ -51,11 +51,17 @@ jobs:
           (New-Object -ComObject WScript.Network).SetDefaultPrinter('Microsoft Print to PDF')
           python tests/print_test.py
 
+      - name: Feature tests
+        shell: pwsh
+        run: python tests/feature_test.py
+
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: print-test-output
-          path: build/printtest
+          name: test-output
+          path: |
+            build/printtest
+            build/featuretest
           if-no-files-found: ignore
           retention-days: 7
 

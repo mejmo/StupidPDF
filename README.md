@@ -23,8 +23,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="Apache 2.0 license"></a>
 </p>
 
-StupidPDF is a small native program built on PDFium, the engine in Chrome. It shows, searches and prints PDFs and copies
-their text, including text in scanned pages through the offline OCR built into Windows. That's all it does.
+StupidPDF is a small native program built on PDFium, the engine in Chrome:
+
+- **Reads**: continuous scrolling, zoom, rotation, full screen, and a dark mode that leaves photos alone
+- **Gets around**: links, a table of contents panel, Back, recent files, and every file opens where you left it
+- **Finds and copies text**, ignoring case and accents
+- **Reads scans**: text recognition for a page or the whole document, offline, with the OCR built into Windows
+- **Prints**: page ranges, several pages per sheet, grayscale, any paper size
 
 ## Performance
 
@@ -61,7 +66,7 @@ Get the installer from [Releases](https://github.com/mejmo/StupidPDF/releases). 
 
 ## Use
 
-Everything is on the keyboard and in the right-click menu.
+Everything is in the menu bar. These are the shortcuts (F1 shows them too):
 
 | Keys | |
 |---|---|
@@ -77,6 +82,11 @@ Everything is on the keyboard and in the right-click menu.
 | Ctrl+F, then Enter / Shift+Enter or F3 / Shift+F3 | Find text, next / previous (ignores case, accents and line breaks) |
 | Ctrl+R | Recognize text on a scanned page (right-click to choose the language) |
 | Ctrl+P | Print: page ranges, several pages per sheet, orientation, grayscale, paper size |
+| Ctrl+Shift+R | Recognize text in the whole document |
+| F9 | Table of contents |
+| Alt+Left | Back to before following a link |
+| Ctrl+Left / Ctrl+Right | Rotate |
+| Ctrl+D | Dark mode |
 | F5 | Reload the file |
 | F11, Esc | Full screen |
 | Ctrl+W | Close |
@@ -86,12 +96,14 @@ Everything is on the keyboard and in the right-click menu.
 Run `build.ps1`. It needs the Visual Studio 2022 C++ tools, CMake and Inno Setup 6, and creates the installer in `dist\`.
 
 `StupidPDF.exe --bench out.txt file.pdf` appends the milliseconds from process start to the first fully drawn page, then
-quits. `python tests/print_test.py` prints through the real dialog to "Microsoft Print to PDF" and checks the results
+quits, and `tests/compare.py` does that alternately for two builds, to see what a change costs.
+
+`python tests/feature_test.py` drives the app through its features. `python tests/print_test.py` prints through the real dialog to "Microsoft Print to PDF" and checks the results
 (needs `pip install pymupdf pillow`).
 
 ## Release
 
-Set the new version in `installer.iss` and `src/app.rc`, then push a tag with the same number, such as `v1.2.0`. GitHub
+Set the new version in `installer.iss`, `src/resource.h` and `src/app.rc`, then push a tag with the same number, such as `v1.2.0`. GitHub
 Actions builds, tests and signs it, and attaches the installer to the Release.
 
 **Signing** uses Azure Artifact Signing, with the account shared with sf-querynator. It needs the repository secrets
@@ -100,7 +112,9 @@ Actions builds, tests and signs it, and attaches the installer to the Release.
 
 ## How it works
 
-- `src/main.cpp`: window, layout, selection. Plain Win32.
+- `src/main.cpp`: window, layout, selection, panels. Plain Win32. At startup the first page comes before
+  everything else: even the menu bar is only added once the page is on screen.
+- `src/settings.cpp`, `src/theme.cpp`: what is remembered between runs (in `HKCU\Software\StupidPDF`), and dark mode.
 - `src/engine.cpp`: one worker thread that owns PDFium, rendering what is visible first.
 - `src/print.cpp`: Windows' Print dialog extended with layout options; sheets are laid out here, so they
   work with any printer.

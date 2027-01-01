@@ -21,11 +21,16 @@ enum {
     WM_ENG_FOUND,                // search results changed
     WM_ENG_PRINT,                // wParam: PrintState, lParam: sides done << 32 | sides in total
     WM_ENG_OCR,                  // wParam: page, lParam: OcrResult
+    WM_ENG_OCRALL,               // wParam: pages done, lParam: pages in total
+    WM_ENG_GOTO,                 // wParam: page, lParam: x << 32 | y, in points from its top-left
+    WM_ENG_OUTLINE,              // the table of contents is ready
 };
 enum OpenResult { OPEN_OK, OPEN_PASSWORD, OPEN_NOTFOUND, OPEN_BAD, OPEN_NOENGINE };
 enum OcrResult { OCR_OK, OCR_NOTHING, OCR_NOLANGUAGE, OCR_FAILED };
 
 enum PrintState { PRINT_PROGRESS, PRINT_DONE, PRINT_CANCELLED, PRINT_FAILED };
+
+constexpr int kDarkPaper = 24;  // gray level of white paper in dark mode
 
 struct PageSize { float w, h; };  // points, as displayed (rotation applied)
 
@@ -36,6 +41,16 @@ struct Glyph {
     float l, t, r, b;
     bool HasBox() const { return r > l && b > t; }
 };
+// Turns a box clockwise by r quarter turns, together with the w x h page it is on.
+inline Glyph Rotated(const Glyph& g, int r, float w, float h) {
+    switch (r & 3) {
+        case 1: return {g.ch, h - g.b, g.l, h - g.t, g.r};
+        case 2: return {g.ch, w - g.r, h - g.b, w - g.l, h - g.t};
+        case 3: return {g.ch, g.t, w - g.r, g.b, w - g.l};
+    }
+    return g;
+}
+
 struct TextLayer {
     std::vector<Glyph> glyphs;
     bool ocr = false;
@@ -45,12 +60,31 @@ struct TextLayer {
     }
 };
 
+// A place in the document as the PDF states it: page coordinates, y upwards.
+struct Target {
+    int page = -1;
+    bool hasPos = false;
+    float x = 0, y = 0;
+};
+struct Link {
+    Glyph box{};
+    Target to;         // if page >= 0
+    std::wstring url;  // otherwise
+};
+struct OutlineItem {
+    std::wstring title, url;
+    int level;
+    Target to;
+};
+
 // Pixels of `area` of a page that is w x h pixels in full.
 struct PageBitmap {
     HBITMAP hbm = nullptr;
     void* bits = nullptr;
     int w = 0, h = 0;
     RECT area{};
+    int rotation = 0;
+    bool dark = false;
     std::atomic<bool> partial{false};  // still being drawn; shown anyway when a page is slow
     size_t Bytes() const { return size_t(area.right - area.left) * (area.bottom - area.top) * 4; }
     ~PageBitmap() { if (hbm) DeleteObject(hbm); }
@@ -63,6 +97,8 @@ struct Want {
     int w, h;       // full page size in pixels
     RECT area;      // part to render
     RECT need;      // part that must be covered for an existing bitmap to do
+    int rotation;   // clockwise quarter turns; w and h are those of the turned page
+    bool dark;
 };
 
 struct TextPos {
@@ -88,7 +124,15 @@ public:
     void Open(std::wstring path, std::string password);
     void SetWants(std::vector<Want> render, std::vector<int> text, int currentPage);
     void Copy(TextPos from, TextPos to);
-    void Ocr(int page, std::wstring language);
+    // rotation: how the page is being viewed, as sideways text can't be recognized.
+    void Ocr(int page, std::wstring language, int rotation);
+    void OcrAll(std::wstring language, int rotation);  // pages without text
+    void CancelOcr();
+
+    std::shared_ptr<std::vector<Link>> Links(int page);  // available together with the text
+    void LoadOutline();
+    std::vector<OutlineItem> Outline();
+    void GoTo(Target target);  // works out where it is and posts WM_ENG_GOTO
 
     // Finds all matches, page by page from startPage on. Ignores case, accents and line breaks.
     void Search(std::wstring text, int startPage);  // empty text ends the search

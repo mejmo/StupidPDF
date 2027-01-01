@@ -45,3 +45,19 @@
 #define IDC_P_SIZE 2007
 #define IDC_P_PAPER 2008
 #define IDC_P_INFO 2009
+
+#define IDR_MENU 21
+#define ID_OCRALL 226
+#define ID_OUTLINE 227
+#define ID_BACK 228
+#define ID_ROTATELEFT 229
+#define ID_ROTATERIGHT 230
+#define ID_DARK 231
+#define ID_KEYS 232
+#define ID_ABOUT 233
+#define ID_CLEARRECENT 234
+#define ID_NEXTPAGE 235
+#define ID_PREVPAGE 236
+#define ID_RECENT 400  // + index of the file
+
+#define VERSION_TEXT "1.3.0"

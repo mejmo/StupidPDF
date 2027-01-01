@@ -1,9 +1,12 @@
 #include "engine.h"
+#include <emmintrin.h>
 #include <algorithm>
 #include <cmath>
 #include <list>
 #include <thread>
 #include "fpdf_annot.h"
+#include "fpdf_doc.h"
+#include "fpdf_edit.h"
 #include "fpdf_flatten.h"
 #include "fpdf_formfill.h"
 #include "fpdf_progressive.h"
@@ -14,6 +17,8 @@
 static const size_t kBitmapBudget = 256u << 20;
 static const size_t kMaxTextLayers = 64;
 static const size_t kMaxOpenPages = 8;
+static const int kDarkGain = 209;  // black becomes light gray, not glaring white
+static const int kMaxOcrThreads = 3;  // for whole documents; leaves room for everything else
 static const double kProgressMs = 150;  // how often a slow page is shown while it is drawn
 static const LONGLONG kLoadToMemory = 32 << 20;  // smaller files are read whole, leaving them unlocked
 
@@ -109,7 +114,15 @@ struct Engine::Impl {
     std::vector<PageSize> sizes;
     std::map<Key, std::shared_ptr<PageBitmap>> bitmaps;
     std::map<int, std::shared_ptr<TextLayer>> texts;
-    std::vector<std::pair<int, std::wstring>> ocrQueue;  // page, language
+    struct OcrTask { int page; std::wstring language; int rotation; bool all; };
+    std::vector<OcrTask> ocrQueue;  // single pages before those of a whole document
+    int ocrRunning = 0;
+    int ocrDone = 0, ocrTotal = 0;  // of a whole document; total 0: not running
+    unsigned ocrBatch = 0;
+    std::map<int, std::shared_ptr<std::vector<Link>>> links;
+    bool outlineWanted = false;
+    std::vector<OutlineItem> outline;
+    std::unique_ptr<Target> gotoTarget;
     bool copying = false;
     TextPos copyFrom, copyTo;
     int copyPage = 0;
@@ -135,14 +148,15 @@ struct Engine::Impl {
     int sizesKnown = 0;
     std::list<std::pair<int, FPDF_PAGE>> pages;  // most recently used first
 
-    enum Kind { PRINTSTART, PRINT, RENDER, TEXT, OCR, SEARCH, COPY, SIZES, OPEN };
+    enum Kind { GOTO, OUTLINE, PRINTSTART, PRINT, RENDER, TEXT, OCR, SEARCH, COPY, SIZES, OPEN };
     struct Task { Kind kind; Want want; int page; };
 
     void Post(UINT msg, WPARAM w = 0, LPARAM l = 0) { PostMessageW(hwnd, msg, w, l); }
 
     bool Satisfied(const Want& w) {
         auto it = bitmaps.find({w.page, w.detail});
-        return it != bitmaps.end() && !it->second->partial && it->second->w == w.w && it->second->h == w.h && Covers(it->second->area, w.need);
+        return it != bitmaps.end() && !it->second->partial && it->second->w == w.w && it->second->h == w.h &&
+               it->second->rotation == w.rotation && it->second->dark == w.dark && Covers(it->second->area, w.need);
     }
 
     bool Searching() const { return !query.empty() && searched < int(sizes.size()); }
@@ -152,17 +166,20 @@ struct Engine::Impl {
         if (newPrint) { t.kind = PRINTSTART; return true; }  // before the document can change
         if (openPending) { t.kind = OPEN; return true; }
         if (!doc) { t.kind = PRINT; return printing; }
+        if (gotoTarget) { t.kind = GOTO; return true; }
         for (auto& w : wants)
             if (!w.prefetch && !Satisfied(w)) { t.kind = RENDER; t.want = w; return true; }
         for (int p : textWants)
-            if (!texts.count(p)) { t.kind = TEXT; t.page = p; return true; }
+            if (!texts.count(p) || !links.count(p)) { t.kind = TEXT; t.page = p; return true; }
         if (printing) { t.kind = PRINT; return true; }
-        if (!ocrQueue.empty()) { t.kind = OCR; t.page = ocrQueue.front().first; return true; }
+        if (outlineWanted) { t.kind = OUTLINE; return true; }
+        if (!ocrQueue.empty() && !ocrQueue.front().all) { t.kind = OCR; return true; }
         if (Searching()) { t.kind = SEARCH; return true; }
         if (copying) { t.kind = COPY; return true; }
         for (auto& w : wants)
             if (w.prefetch && !Satisfied(w)) { t.kind = RENDER; t.want = w; return true; }
         if (sizesKnown < int(sizes.size())) { t.kind = SIZES; return true; }
+        if (!ocrQueue.empty() && ocrRunning < kMaxOcrThreads) { t.kind = OCR; return true; }
         return false;
     }
 
@@ -190,7 +207,9 @@ struct Engine::Impl {
                 case OPEN: DoOpen(); break;
                 case RENDER: DoRender(t.want); break;
                 case TEXT: DoText(t.page); break;
-                case OCR: DoOcr(t.page); break;
+                case OCR: DoOcr(); break;
+                case GOTO: DoGoTo(); break;
+                case OUTLINE: DoOutline(); break;
                 case SEARCH: DoSearch(); break;
                 case COPY: DoCopy(); break;
                 case SIZES: DoSizes(50); break;
@@ -354,7 +373,8 @@ struct Engine::Impl {
         std::lock_guard<std::mutex> lk(m);
         if (openPending) return false;
         for (auto& w : wants)
-            if (w.page == t.page && w.detail == t.detail && w.w == t.w && w.h == t.h && Covers(t.area, w.need)) return true;
+            if (w.page == t.page && w.detail == t.detail && w.w == t.w && w.h == t.h && w.rotation == t.rotation &&
+                w.dark == t.dark && Covers(t.area, w.need)) return true;
         return false;
     }
 
@@ -362,13 +382,67 @@ struct Engine::Impl {
     void ShowPartial(const Want& t, const std::shared_ptr<PageBitmap>& bmp) {
         {
             std::lock_guard<std::mutex> lk(m);
-            if (openPending || t.detail || t.prefetch) return;
+            if (openPending || t.detail || t.prefetch || t.dark) return;  // colors are turned dark last
             auto& slot = bitmaps[{t.page, false}];
-            if (slot && slot != bmp) return;
+            if (slot && slot != bmp && slot->rotation == t.rotation) return;
             bmp->partial = true;
             slot = bmp;
         }
         Post(WM_ENG_RENDERED, t.page);
+    }
+
+    // Turns light colors dark and the other way round, keeping their hue. Pictures stay as they are,
+    // unless they make up most of the page: then it is a scan.
+    void Darken(const Want& t, FPDF_PAGE page, unsigned char* bits, int w, int h) {
+        std::vector<RECT> keep;
+        double covered = 0;
+        int n = FPDFPage_CountObjects(page);
+        for (int i = 0; i < n && keep.size() < 500; i++) {
+            FPDF_PAGEOBJECT o = FPDFPage_GetObject(page, i);
+            float l, b, r, top;
+            if (FPDFPageObj_GetType(o) != FPDF_PAGEOBJ_IMAGE || !FPDFPageObj_GetBounds(o, &l, &b, &r, &top)) continue;
+            int x0, y0, x1, y1;
+            FPDF_PageToDevice(page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, l, top, &x0, &y0);
+            FPDF_PageToDevice(page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, r, b, &x1, &y1);
+            RECT c{(std::min)(x0, x1), (std::min)(y0, y1), (std::max)(x0, x1), (std::max)(y0, y1)};
+            covered += double(c.right - c.left) * (c.bottom - c.top);
+            keep.push_back(c);
+        }
+        if (covered > 0.6 * t.w * t.h) keep.clear();
+        std::vector<char> skip(w);
+        for (int y = 0; y < h; y++) {
+            bool any = false;
+            for (auto& c : keep)
+                if (y >= c.top && y < c.bottom && c.left < w && c.right > 0) {
+                    if (!any) std::fill(skip.begin(), skip.end(), char(0));
+                    any = true;
+                    std::fill(skip.begin() + (std::max)(0L, c.left), skip.begin() + (std::max)(0L, (std::min)(LONG(w), c.right)), char(1));
+                }
+            unsigned char* p = bits + size_t(y) * w * 4;
+            int x = 0;
+            if (!any) {  // four pixels at a time
+                const __m128i zero = _mm_setzero_si128(), low = _mm_set1_epi32(0xFF), full = _mm_set1_epi16(255);
+                const __m128i gain = _mm_set1_epi16(kDarkGain), paper = _mm_set1_epi16(kDarkPaper);
+                for (; x + 4 <= w; x += 4, p += 16) {
+                    __m128i c = _mm_loadu_si128(reinterpret_cast<__m128i*>(p));
+                    __m128i g = _mm_srli_epi32(c, 8), r = _mm_srli_epi32(c, 16);
+                    __m128i hi = _mm_and_si128(_mm_max_epu8(c, _mm_max_epu8(g, r)), low), lo = _mm_and_si128(_mm_min_epu8(c, _mm_min_epu8(g, r)), low);
+                    __m128i sum = _mm_add_epi32(hi, lo);
+                    sum = _mm_or_si128(sum, _mm_slli_epi32(sum, 16));
+                    auto turn = [&](__m128i v, __m128i k) {
+                        v = _mm_add_epi16(v, _mm_sub_epi16(full, k));
+                        return _mm_add_epi16(_mm_srli_epi16(_mm_mullo_epi16(v, gain), 8), paper);
+                    };
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(p), _mm_packus_epi16(turn(_mm_unpacklo_epi8(c, zero), _mm_unpacklo_epi32(sum, sum)),
+                                                                                      turn(_mm_unpackhi_epi8(c, zero), _mm_unpackhi_epi32(sum, sum))));
+                }
+            }
+            for (; x < w; x++, p += 4) {
+                if (any && skip[x]) continue;
+                int shift = 255 - (std::max)({p[0], p[1], p[2]}) - (std::min)({p[0], p[1], p[2]});
+                for (int k = 0; k < 3; k++) p[k] = (unsigned char)(((p[k] + shift) * kDarkGain >> 8) + kDarkPaper);
+            }
+        }
     }
 
     void DoRender(const Want& t) {
@@ -376,6 +450,8 @@ struct Engine::Impl {
         bmp->w = t.w;
         bmp->h = t.h;
         bmp->area = t.area;
+        bmp->rotation = t.rotation;
+        bmp->dark = t.dark;
         int w = t.area.right - t.area.left, h = t.area.bottom - t.area.top;
         BITMAPINFO bi{};
         bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
@@ -391,7 +467,7 @@ struct Engine::Impl {
                 pause.impl = this;
                 pause.seen = epoch;
                 pause.until = NowMs() + kProgressMs;
-                int s = FPDF_RenderPageBitmap_Start(fb, page, -t.area.left, -t.area.top, t.w, t.h, 0, FPDF_ANNOT, &pause);
+                int s = FPDF_RenderPageBitmap_Start(fb, page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, FPDF_ANNOT, &pause);
                 while (s == FPDF_RENDER_TOBECONTINUED) {
                     pause.seen = epoch;
                     if (!StillWanted(t)) { done = false; break; }
@@ -402,7 +478,8 @@ struct Engine::Impl {
                     s = FPDF_RenderPage_Continue(page, &pause);
                 }
                 FPDF_RenderPage_Close(page);
-                if (done && form) FPDF_FFLDraw(form, fb, page, -t.area.left, -t.area.top, t.w, t.h, 0, FPDF_ANNOT);
+                if (done && form) FPDF_FFLDraw(form, fb, page, -t.area.left, -t.area.top, t.w, t.h, t.rotation, FPDF_ANNOT);
+                if (done && t.dark) Darken(t, page, static_cast<unsigned char*>(bmp->bits), w, h);
             }
             FPDFBitmap_Destroy(fb);
             if (!done) {
@@ -486,16 +563,150 @@ struct Engine::Impl {
         }
     }
 
+    // ---- links and contents ----
+
+    Target ReadDest(FPDF_DEST dest) {
+        Target t;
+        if (!dest) return t;
+        t.page = FPDFDest_GetDestPageIndex(doc, dest);
+        FPDF_BOOL hx = 0, hy = 0, hz = 0;
+        FS_FLOAT x = 0, y = 0, z = 0;
+        if (FPDFDest_GetLocationInPage(dest, &hx, &hy, &hz, &x, &y, &z) && hy) {
+            t.hasPos = true;
+            t.x = hx ? x : 0;
+            t.y = y;
+            return t;
+        }
+        unsigned long n = 0;
+        FS_FLOAT p[4] = {};
+        unsigned long view = FPDFDest_GetView(dest, &n, p);
+        if ((view == PDFDEST_VIEW_FITH || view == PDFDEST_VIEW_FITBH) && n >= 1) { t.hasPos = true; t.y = p[0]; }
+        if (view == PDFDEST_VIEW_FITR && n >= 4) { t.hasPos = true; t.x = p[0]; t.y = p[3]; }
+        return t;
+    }
+
+    // Only places in this document and web addresses; PDFs can also ask to start programs or open files.
+    void ReadAction(FPDF_ACTION action, Target& to, std::wstring& url) {
+        unsigned long type = action ? FPDFAction_GetType(action) : 0;
+        if (type == PDFACTION_GOTO) to = ReadDest(FPDFAction_GetDest(doc, action));
+        if (type == PDFACTION_URI) {
+            std::string s(FPDFAction_GetURIPath(doc, action, nullptr, 0), '\0');
+            if (s.empty()) return;
+            FPDFAction_GetURIPath(doc, action, s.data(), (unsigned long)s.size());
+            s.resize(strlen(s.c_str()));
+            url.resize(s.size());
+            url.resize(MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), url.data(), int(url.size())));
+        }
+    }
+
+    // The box of a page rectangle as displayed, in points.
+    static Glyph ToBox(FPDF_PAGE page, double l, double t, double r, double b) {
+        const double S = 64;
+        int W = int(FPDF_GetPageWidthF(page) * S), H = int(FPDF_GetPageHeightF(page) * S), x0, y0, x1, y1;
+        FPDF_PageToDevice(page, 0, 0, W, H, 0, l, t, &x0, &y0);
+        FPDF_PageToDevice(page, 0, 0, W, H, 0, r, b, &x1, &y1);
+        return {0, float((std::min)(x0, x1) / S), float((std::min)(y0, y1) / S), float((std::max)(x0, x1) / S), float((std::max)(y0, y1) / S)};
+    }
+
+    std::shared_ptr<std::vector<Link>> ReadLinks(int index) {
+        auto out = std::make_shared<std::vector<Link>>();
+        FPDF_PAGE page = Page(index);
+        if (!page) return out;
+        int pos = 0;
+        FPDF_LINK link;
+        while (out->size() < 5000 && FPDFLink_Enumerate(page, &pos, &link)) {
+            Link k;
+            FS_RECTF r{};
+            if (!FPDFLink_GetAnnotRect(link, &r)) continue;
+            k.to = ReadDest(FPDFLink_GetDest(doc, link));
+            if (k.to.page < 0) ReadAction(FPDFLink_GetAction(link), k.to, k.url);
+            k.box = ToBox(page, r.left, r.top, r.right, r.bottom);
+            if (k.to.page >= 0 || !k.url.empty()) out->push_back(k);
+        }
+        // Addresses that are merely written in the text.
+        if (FPDF_TEXTPAGE tp = FPDFText_LoadPage(page)) {
+            if (FPDF_PAGELINK web = FPDFLink_LoadWebLinks(tp)) {
+                int n = FPDFLink_CountWebLinks(web);
+                for (int i = 0; i < n && out->size() < 5000; i++) {
+                    Link k;
+                    int len = FPDFLink_GetURL(web, i, nullptr, 0);
+                    if (len <= 1) continue;
+                    k.url.resize(len);
+                    FPDFLink_GetURL(web, i, reinterpret_cast<unsigned short*>(k.url.data()), len);
+                    k.url.resize(wcslen(k.url.c_str()));
+                    for (int j = 0, m2 = FPDFLink_CountRects(web, i); j < m2; j++) {
+                        double l, t, r, b;
+                        if (!FPDFLink_GetRect(web, i, j, &l, &t, &r, &b)) continue;
+                        k.box = ToBox(page, l, t, r, b);
+                        out->push_back(k);
+                    }
+                }
+                FPDFLink_CloseWebLinks(web);
+            }
+            FPDFText_ClosePage(tp);
+        }
+        return out;
+    }
+
+    void DoOutline() {
+        std::vector<OutlineItem> items;
+        // Limits, as a damaged file can link its entries in a circle.
+        auto walk = [&](auto& self, FPDF_BOOKMARK parent, int level) -> void {
+            for (auto b = FPDFBookmark_GetFirstChild(doc, parent); b && items.size() < 20000; b = FPDFBookmark_GetNextSibling(doc, b)) {
+                OutlineItem it;
+                it.level = level;
+                it.title.resize(FPDFBookmark_GetTitle(b, nullptr, 0) / 2);
+                if (!it.title.empty()) FPDFBookmark_GetTitle(b, it.title.data(), (unsigned long)(it.title.size() * 2));
+                it.title.resize(wcslen(it.title.c_str()));
+                it.to = ReadDest(FPDFBookmark_GetDest(doc, b));
+                if (it.to.page < 0) ReadAction(FPDFBookmark_GetAction(b), it.to, it.url);
+                items.push_back(std::move(it));
+                if (level < 30) self(self, b, level + 1);
+            }
+        };
+        walk(walk, nullptr, 0);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            outlineWanted = false;
+            if (openPending) return;
+            outline = std::move(items);
+        }
+        Post(WM_ENG_OUTLINE);
+    }
+
+    void DoGoTo() {
+        Target t;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            t = *gotoTarget;
+            gotoTarget.reset();
+            if (t.page < 0 || t.page >= int(sizes.size())) return;
+        }
+        int x = 0, y = 0;
+        FPDF_PAGE page = t.hasPos ? Page(t.page) : nullptr;
+        if (page) {
+            Glyph g = ToBox(page, t.x, t.y, t.x, t.y);
+            x = (std::max)(0, int(g.l));
+            y = (std::max)(0, (std::min)(int(g.t), int(FPDF_GetPageHeightF(page))));
+        }
+        Post(WM_ENG_GOTO, t.page, LPARAM(x) << 32 | LPARAM(y));
+    }
+
     void DoText(int page) {
         auto layer = ExtractText(page, true);
+        auto found = ReadLinks(page);
         {
             std::lock_guard<std::mutex> lk(m);
             if (openPending) return;
+            for (auto it = links.begin(); it != links.end() && links.size() >= kMaxTextLayers;)
+                it = std::find(textWants.begin(), textWants.end(), it->first) != textWants.end() ? std::next(it) : links.erase(it);
             for (auto it = texts.begin(); it != texts.end() && texts.size() >= kMaxTextLayers;) {
                 bool keep = it->second->ocr || std::find(textWants.begin(), textWants.end(), it->first) != textWants.end();
                 it = keep ? std::next(it) : texts.erase(it);
             }
-            texts[page] = layer;
+            auto& slot = texts[page];
+            if (!slot || !slot->ocr) slot = layer;
+            links[page] = found;
         }
         Post(WM_ENG_TEXT, page);
     }
@@ -743,46 +954,73 @@ struct Engine::Impl {
     }
 
     // Renders here, recognizes on a thread of its own: recognition can take a second.
-    void DoOcr(int page) {
-        unsigned id;
-        std::wstring language;
+    void DoOcr() {
+        OcrTask task;
+        unsigned id, batch;
+        bool known = false, hasText = false;
         {
             std::lock_guard<std::mutex> lk(m);
             if (openPending || ocrQueue.empty()) return;
-            language = ocrQueue.front().second;
+            task = ocrQueue.front();
             ocrQueue.erase(ocrQueue.begin());
             id = docId;
+            batch = ocrBatch;
+            auto it = texts.find(task.page);
+            if (it != texts.end()) { known = true; hasText = it->second->HasText(); }
         }
-        FPDF_PAGE p = Page(page);
-        if (!p) { Post(WM_ENG_OCR, page, OCR_FAILED); return; }
+        if (task.all) {
+            if (!known) hasText = ExtractText(task.page, false)->HasText();
+            if (hasText) { CountOcr(batch); return; }
+        }
+        FPDF_PAGE p = Page(task.page);
+        if (!p) {
+            if (task.all) CountOcr(batch);
+            else Post(WM_ENG_OCR, task.page, OCR_FAILED);
+            return;
+        }
         double pw = FPDF_GetPageWidthF(p), ph = FPDF_GetPageHeightF(p);
+        if (task.rotation & 1) std::swap(pw, ph);
         double scale = (std::min)({300 / 72.0, OcrMaxDimension() / (std::max)(pw, ph), std::sqrt(40e6 / (pw * ph))});
         int w = (std::max)(1, int(pw * scale)), h = (std::max)(1, int(ph * scale));
         auto pixels = std::make_shared<std::vector<unsigned char>>(size_t(w) * h * 4);
         FPDF_BITMAP fb = FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRx, pixels->data(), w * 4);
         FPDFBitmap_FillRect(fb, 0, 0, w, h, 0xFFFFFFFF);
-        FPDF_RenderPageBitmap(fb, p, 0, 0, w, h, 0, FPDF_ANNOT);
-        if (form) FPDF_FFLDraw(form, fb, p, 0, 0, w, h, 0, FPDF_ANNOT);
+        FPDF_RenderPageBitmap(fb, p, 0, 0, w, h, task.rotation, FPDF_ANNOT);
+        if (form) FPDF_FFLDraw(form, fb, p, 0, 0, w, h, task.rotation, FPDF_ANNOT);
         FPDFBitmap_Destroy(fb);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            ocrRunning++;
+        }
 
         std::thread([=] {
             auto layer = std::make_shared<TextLayer>();
             layer->ocr = true;
-            OcrResult r = RecognizeText(pixels->data(), w, h, language, *layer);
-            for (auto& g : layer->glyphs) {
-                g.l = float(g.l / scale);
-                g.r = float(g.r / scale);
-                g.t = float(g.t / scale);
-                g.b = float(g.b / scale);
+            OcrResult r = RecognizeText(pixels->data(), w, h, task.language, *layer);
+            for (auto& g : layer->glyphs)
+                g = Rotated({g.ch, float(g.l / scale), float(g.t / scale), float(g.r / scale), float(g.b / scale)}, 4 - task.rotation, float(pw), float(ph));
+            {
+                std::lock_guard<std::mutex> lk(m);
+                ocrRunning--;
+                if (docId == id) {
+                    if (r == OCR_OK) {
+                        texts[task.page] = layer;
+                        folded.erase(task.page);
+                    }
+                    if (!task.all) Post(WM_ENG_OCR, task.page, r);
+                }
             }
-            std::lock_guard<std::mutex> lk(m);
-            if (docId != id) return;
-            if (r == OCR_OK) {
-                texts[page] = layer;
-                folded.erase(page);
-            }
-            Post(WM_ENG_OCR, page, r);
+            if (task.all) CountOcr(batch);
+            cv.notify_one();
         }).detach();
+    }
+
+    void CountOcr(unsigned batch) {
+        std::lock_guard<std::mutex> lk(m);
+        if (batch != ocrBatch || !ocrTotal) return;
+        int done = ++ocrDone, total = ocrTotal;
+        if (done == total) ocrTotal = 0;
+        Post(WM_ENG_OCRALL, done, total);
     }
 };
 
@@ -804,6 +1042,12 @@ void Engine::Open(std::wstring path, std::string password) {
         d->bitmaps.clear();
         d->texts.clear();
         d->ocrQueue.clear();
+        d->ocrTotal = 0;
+        d->ocrBatch++;
+        d->links.clear();
+        d->outline.clear();
+        d->outlineWanted = false;
+        d->gotoTarget.reset();
         d->copying = false;
         d->query.clear();
         d->folded.clear();
@@ -836,10 +1080,55 @@ void Engine::Copy(TextPos from, TextPos to) {
     d->cv.notify_one();
 }
 
-void Engine::Ocr(int page, std::wstring language) {
+void Engine::Ocr(int page, std::wstring language, int rotation) {
     {
         std::lock_guard<std::mutex> lk(d->m);
-        d->ocrQueue.push_back({page, std::move(language)});
+        d->ocrQueue.insert(d->ocrQueue.begin(), {page, std::move(language), rotation, false});
+    }
+    d->cv.notify_one();
+}
+
+void Engine::OcrAll(std::wstring language, int rotation) {
+    {
+        std::lock_guard<std::mutex> lk(d->m);
+        d->ocrBatch++;
+        d->ocrDone = 0;
+        d->ocrTotal = int(d->sizes.size());
+        for (int i = 0; i < d->ocrTotal; i++) d->ocrQueue.push_back({i, language, rotation, true});
+    }
+    d->cv.notify_one();
+}
+
+void Engine::CancelOcr() {
+    std::lock_guard<std::mutex> lk(d->m);
+    d->ocrBatch++;
+    d->ocrTotal = 0;
+    d->ocrQueue.clear();
+}
+
+std::shared_ptr<std::vector<Link>> Engine::Links(int page) {
+    std::lock_guard<std::mutex> lk(d->m);
+    auto it = d->links.find(page);
+    return it == d->links.end() ? nullptr : it->second;
+}
+
+void Engine::LoadOutline() {
+    {
+        std::lock_guard<std::mutex> lk(d->m);
+        d->outlineWanted = true;
+    }
+    d->cv.notify_one();
+}
+
+std::vector<OutlineItem> Engine::Outline() {
+    std::lock_guard<std::mutex> lk(d->m);
+    return d->outline;
+}
+
+void Engine::GoTo(Target target) {
+    {
+        std::lock_guard<std::mutex> lk(d->m);
+        d->gotoTarget = std::make_unique<Target>(target);
     }
     d->cv.notify_one();
 }

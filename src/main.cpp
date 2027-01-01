@@ -12,21 +12,25 @@
 #include "engine.h"
 #include "print.h"
 #include "resource.h"
+#include "settings.h"
+#include "theme.h"
 
 using std::max;
 using std::min;
 
 static const wchar_t kApp[] = L"StupidPDF";
-static const wchar_t kRegKey[] = L"Software\\StupidPDF";
-static const COLORREF kBackground = RGB(82, 86, 89);
+static const COLORREF kBackground = RGB(82, 86, 89), kDarkBackground = RGB(46, 47, 50);
 static const double kMaxWhole = 16e6;  // pages with more pixels than this are kept blurry + a sharp visible part
 static const double kMinZoom = 0.1, kMaxZoom = 32;
-enum { TIMER_HINT = 1, TIMER_DRAG };
+enum { TIMER_HINT = 1, TIMER_DRAG, TIMER_REMEMBER, TIMER_MENU };
 
 enum class Fit { Auto, Width, Page, None };
 
 static HINSTANCE g_inst;
 static HWND g_wnd;
+static HMENU g_menu;
+static bool g_dark;
+static int g_menuSpace;  // > 0: this many pixels are kept free for the menu bar, which is still to come
 static Engine g_eng;
 static std::wstring g_path, g_message, g_hint;
 static std::wstring g_bench;  // --bench: write timings to this file and quit
@@ -36,6 +40,8 @@ static std::vector<PageSize> g_sizes;
 static std::vector<LONGLONG> g_tops;
 static LONGLONG g_docH;
 static int g_docW, g_cw, g_ch, g_dpi = 96;
+static int g_ox;   // left edge of the document area: the width of the contents panel
+static int g_rot;  // view rotation, in clockwise quarter turns
 static double g_zoom = 1;  // 1 = 100%
 static Fit g_fit = Fit::Auto;
 static LONGLONG g_sx, g_sy;
@@ -45,6 +51,25 @@ static bool g_inLayout;
 struct Anchor { int page; double x, y; int cx, cy; };
 static bool g_reloading;
 static Anchor g_reloadAnchor;
+static std::vector<Anchor> g_history;  // places jumped away from, for Back
+
+// Table of contents
+static HWND g_tree;
+static std::vector<OutlineItem> g_outline;
+static bool g_outlineOpen, g_outlineAsked, g_outlineRestore, g_fillingTree;
+static bool g_splitting;
+
+// Links
+static bool g_overLink, g_downOnLink;
+static Link g_downLink;
+static POINT g_downAt;
+static std::wstring g_hoverUrl;
+
+// Start screen
+static std::vector<Recent> g_recents;
+static std::vector<RECT> g_recentRects;
+static int g_hotRecent = -1;
+static bool g_ocrAll;
 
 static TextPos g_selA, g_selB;  // anchor and moving end
 static bool g_selecting, g_panning;
@@ -67,8 +92,29 @@ static int g_backW, g_backH;
 static int Px(int v) { return MulDiv(v, g_dpi, 96); }
 static double Scale() { return g_zoom * g_dpi / 72; }
 static int PageCount() { return int(g_sizes.size()); }
-static int PageW(int i) { return max(1, int(lround(g_sizes[i].w * Scale()))); }
-static int PageH(int i) { return max(1, int(lround(g_sizes[i].h * Scale()))); }
+// As seen: with the view rotation applied. g_sizes, text and links are all unrotated.
+static PageSize SeenSize(int i) {
+    PageSize s = g_sizes[i];
+    if (g_rot & 1) std::swap(s.w, s.h);
+    return s;
+}
+static Glyph Seen(const Glyph& g, int page) { return Rotated(g, g_rot, g_sizes[page].w, g_sizes[page].h); }
+static int PageW(int i) { return max(1, int(lround(SeenSize(i).w * Scale()))); }
+static int PageH(int i) { return max(1, int(lround(SeenSize(i).h * Scale()))); }
+static std::wstring FileName(const std::wstring& path) { return path.substr(path.find_last_of(L"\\/") + 1); }
+
+// Mouse position on the screen -> in the document area.
+static POINT ViewPoint(int x, int y) {
+    POINT p{x, y};
+    ScreenToClient(g_wnd, &p);
+    p.x -= g_ox;
+    return p;
+}
+static POINT CursorPoint() {
+    POINT p;
+    GetCursorPos(&p);
+    return ViewPoint(p.x, p.y);
+}
 
 static int PageAt(LONGLONG y) {
     auto it = std::upper_bound(g_tops.begin(), g_tops.end(), y);
@@ -89,7 +135,7 @@ static RECT PageRect(int i) {
 static void UpdateTitle() {
     std::wstring t = kApp;
     if (!g_path.empty()) {
-        std::wstring name = g_path.substr(g_path.find_last_of(L"\\/") + 1);
+        std::wstring name = FileName(g_path);
         if (PageCount())
             name += L"  \x2013  " + std::to_wstring(CurrentPage() + 1) + L" / " + std::to_wstring(PageCount()) + L"  \x2013  " +
                     std::to_wstring(lround(g_zoom * 100)) + L"%";
@@ -116,7 +162,7 @@ static void UpdateWants() {
             bh = max(1, int(h * f));
         }
         RECT all{0, 0, bw, bh};
-        wants.push_back({i, false, prefetch, bw, bh, all, all});
+        wants.push_back({i, false, prefetch, bw, bh, all, all, g_rot, g_dark});
         if (px <= kMaxWhole || prefetch) return;
         RECT r = PageRect(i), need;
         if (!IntersectRect(&need, &r, &view)) return;
@@ -124,7 +170,7 @@ static void UpdateWants() {
         RECT area = need, whole{0, 0, w, h};
         InflateRect(&area, g_cw / 4, g_ch / 4);
         IntersectRect(&area, &area, &whole);
-        wants.push_back({i, true, false, w, h, area, need});
+        wants.push_back({i, true, false, w, h, area, need, g_rot, g_dark});
     };
     add(cur, false);
     for (int i = first; i <= last; i++) {
@@ -176,7 +222,7 @@ static void Layout(const Anchor& a) {
     g_inLayout = true;
     int page = min(a.page, PageCount() - 1), gap = Px(8);
     if (g_fit != Fit::None) {
-        PageSize s = g_sizes[page];
+        PageSize s = SeenSize(page);
         double k = g_dpi / 72.0, zw = (g_cw - 2 * gap) / (s.w * k), zh = (g_ch - 2 * gap) / (s.h * k);
         double z = g_fit == Fit::Page ? min(zw, zh) : g_fit == Fit::Auto ? min(zw, 1.5) : zw;
         g_zoom = max(kMinZoom, min(z, kMaxZoom));
@@ -200,6 +246,7 @@ static void Layout(const Anchor& a) {
     // A scrollbar that appeared or went away changed the client area.
     RECT rc;
     GetClientRect(g_wnd, &rc);
+    rc.right -= g_ox;
     if (rc.right != g_cw || rc.bottom != g_ch) {
         g_cw = rc.right;
         g_ch = rc.bottom;
@@ -240,6 +287,31 @@ static void SetFit(Fit f) {
     else Layout(a);
 }
 
+// ---- menu bar ----
+
+// Setting up a menu takes Windows longer than we need for a page of text. So at startup only its space is
+// kept free, and the menu follows when the first page is on screen.
+static void AttachMenu() {
+    if (!g_menuSpace) return;
+    g_menuSpace = 0;
+    KillTimer(g_wnd, TIMER_MENU);
+    g_menu = LoadMenuW(g_inst, MAKEINTRESOURCEW(IDR_MENU));
+    SetMenu(g_wnd, g_menu);
+}
+
+static void PaintMenuSpace() {
+    RECT w;
+    POINT c{0, 0};
+    GetWindowRect(g_wnd, &w);
+    ClientToScreen(g_wnd, &c);
+    int y = c.y - w.top, x = c.x - w.left;
+    RECT r{x, y - g_menuSpace, w.right - w.left - x, y};
+    HDC dc = GetWindowDC(g_wnd);
+    SetDCBrushColor(dc, g_dark ? RGB(32, 33, 36) : GetSysColor(COLOR_MENUBAR));
+    FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH)));
+    ReleaseDC(g_wnd, dc);
+}
+
 // ---- hint shown at the bottom of the window ----
 
 static void ShowHint(std::wstring s, int ms = 3500) {
@@ -262,8 +334,8 @@ static TextPos HitText(int x, int y) {
     RECT r = PageRect(pos.page);
     double px = (x - r.left) / Scale(), py = (y - r.top) / Scale(), best = 1e30;
     for (size_t i = 0; i < layer->glyphs.size(); i++) {
-        const Glyph& g = layer->glyphs[i];
-        if (!g.HasBox()) continue;
+        if (!layer->glyphs[i].HasBox()) continue;
+        Glyph g = Seen(layer->glyphs[i], pos.page);
         double dx = max(0.0, max(g.l - px, px - g.r)), dy = max(0.0, max(g.t - py, py - g.b));
         double d = dx + dy * 5;  // prefer the same line over a nearer word on another
         if (d < best) {
@@ -281,8 +353,11 @@ static bool OverText(int x, int y) {
     if (!layer) return false;
     RECT r = PageRect(p);
     double px = (x - r.left) / Scale(), py = (y - r.top) / Scale();
-    for (auto& g : layer->glyphs)
-        if (g.HasBox() && px >= g.l - 2 && px <= g.r + 2 && py >= g.t - 1 && py <= g.b + 1) return true;
+    for (auto& k : layer->glyphs) {
+        if (!k.HasBox()) continue;
+        Glyph g = Seen(k, p);
+        if (px >= g.l - 2 && px <= g.r + 2 && py >= g.t - 1 && py <= g.b + 1) return true;
+    }
     return false;
 }
 
@@ -352,7 +427,15 @@ static void StartOcr(int page) {
     }
     const OcrLanguage& l = Languages()[CurrentLanguage()];
     ShowHint(L"Recognizing text on page " + std::to_wstring(page + 1) + L"\x2026  (" + l.name + L")", 0);
-    g_eng.Ocr(page, l.tag);
+    g_eng.Ocr(page, l.tag, g_rot);
+}
+
+static void StartOcrAll() {
+    if (g_ocrAll) return;
+    if (Languages().empty()) { StartOcr(0); return; }  // says why
+    g_ocrAll = true;
+    ShowHint(L"Recognizing text\x2026  (Esc to cancel)", 0);
+    g_eng.OcrAll(Languages()[CurrentLanguage()].tag, g_rot);
 }
 
 static HFONT UiFont() {
@@ -386,7 +469,7 @@ static void PlaceSearchBar() {
     if (!g_edit || !g_searchOpen) return;
     RECT e = BarLayout().edit;
     SendMessageW(g_edit, WM_SETFONT, WPARAM(UiFont()), TRUE);
-    SetWindowPos(g_edit, nullptr, e.left, e.top, e.right - e.left, e.bottom - e.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_edit, nullptr, g_ox + e.left, e.top, e.right - e.left, e.bottom - e.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 static void ShowMatch(const Match& m) {
@@ -395,8 +478,9 @@ static void ShowMatch(const Match& m) {
     g_pendingFind = 0;
     if (g_fit == Fit::Page && CurrentPage() != m.page) GoToPage(m.page);
     RECT r = PageRect(m.page);
-    int l = r.left + int(m.box.l * Scale()), t = r.top + int(m.box.t * Scale());
-    int right = r.left + int(m.box.r * Scale()), b = r.top + int(m.box.b * Scale());
+    Glyph box = Seen(m.box, m.page);
+    int l = r.left + int(box.l * Scale()), t = r.top + int(box.t * Scale());
+    int right = r.left + int(box.r * Scale()), b = r.top + int(box.b * Scale());
     LONGLONG x = g_sx, y = g_sy;
     if (t < Px(44) || b > g_ch) y += t - g_ch / 3;  // the bar covers the top
     if (l < 0 || right > g_cw) x += l - g_cw / 3;
@@ -475,14 +559,208 @@ static bool SearchKey(const MSG& m) {
     return false;
 }
 
-// Keys that keep their shortcut meaning in the search box; the rest edit its text.
+// Keys that keep their shortcut meaning in the search box and the contents panel.
 static bool IsGlobalKey(const MSG& m) {
     if (m.message != WM_KEYDOWN && m.message != WM_SYSKEYDOWN) return false;
+    if (m.wParam >= VK_F1 && m.wParam <= VK_F24) return true;
+    if (m.wParam == VK_LEFT && m.message == WM_SYSKEYDOWN) return true;  // Back
     switch (m.wParam) {
-        case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT: case VK_F3: case VK_F5: case VK_F11: return true;
+        case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT: return m.hwnd == g_edit;
         case VK_LEFT: case VK_RIGHT: case VK_HOME: case VK_END: case VK_SPACE: case VK_INSERT: case 'A': case 'C': return false;
     }
     return GetKeyState(VK_CONTROL) < 0;
+}
+
+// ---- jumping around ----
+
+static void Remember() { g_history.push_back(MakeAnchor(g_cw / 2, 0)); }
+
+static void GoBack() {
+    if (g_history.empty()) return;
+    Anchor a = g_history.back();
+    g_history.pop_back();
+    a.cx = g_cw / 2;
+    Layout(a);
+}
+
+static void JumpTo(const Target& t) {
+    if (t.page >= 0 && t.page < PageCount()) g_eng.GoTo(t);
+}
+
+// The engine has worked out where a target is: x, y in points from the top-left of the page.
+static void OnGoTo(int page, int x, int y) {
+    if (page >= PageCount()) return;
+    Remember();
+    if (g_fit == Fit::Page) { GoToPage(page); return; }
+    Glyph g = Rotated({0, float(x), float(y), float(x), float(y)}, g_rot, g_sizes[page].w, g_sizes[page].h);
+    LONGLONG top = g_tops[page] + LONGLONG(g.t * Scale());
+    LONGLONG sx = g_sx;
+    int px = int((max(g_docW, g_cw) - PageW(page)) / 2 + g.l * Scale());
+    if (px < g_sx || px > g_sx + g_cw * 3 / 4) sx = px - Px(40);
+    ScrollTo(sx, top - Px(8));
+}
+
+static void OpenUrl(const std::wstring& url) {
+    // PDFs come from anywhere: only addresses for a browser or mail program, never files or programs.
+    bool ok = false;
+    for (const wchar_t* scheme : {L"http://", L"https://", L"mailto:"}) ok |= !_wcsnicmp(url.c_str(), scheme, wcslen(scheme));
+    if (ok) ShellExecuteW(g_wnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else ShowHint(L"This kind of link is not opened: " + url.substr(0, 80));
+}
+
+static bool LinkAt(int x, int y, Link& out) {
+    if (!PageCount() || x < 0 || x >= g_cw) return false;
+    int p = PageAt(g_sy + y);
+    auto links = g_eng.Links(p);
+    if (!links) return false;
+    RECT r = PageRect(p);
+    double px = (x - r.left) / Scale(), py = (y - r.top) / Scale();
+    for (auto& k : *links) {
+        Glyph g = Seen(k.box, p);
+        if (px >= g.l && px <= g.r && py >= g.t && py <= g.b) { out = k; return true; }
+    }
+    return false;
+}
+
+static void Follow(const Link& k) {
+    g_selA = g_selB = {};
+    if (k.to.page >= 0) JumpTo(k.to);
+    else OpenUrl(k.url);
+}
+
+// Cursor shape, and the address of a web link before it is clicked.
+static void Hover(POINT p) {
+    RECT bar = BarLayout().all;
+    bool overBar = g_searchOpen && PtInRect(&bar, p);
+    Link k;
+    g_overLink = !overBar && !g_selecting && LinkAt(p.x, p.y, k);
+    std::wstring url = g_overLink && k.to.page < 0 ? k.url.substr(0, 120) : L"";
+    if (url != g_hoverUrl) {
+        g_hoverUrl = url;
+        InvalidateRect(g_wnd, nullptr, FALSE);
+    }
+}
+
+// ---- contents panel ----
+
+static int SplitterW() { return Px(5); }
+
+static void PlaceOutline() {
+    if (!g_tree) return;
+    RECT rc;
+    GetClientRect(g_wnd, &rc);
+    SetWindowPos(g_tree, nullptr, 0, 0, max(0, g_ox - SplitterW()), rc.bottom, SWP_NOZORDER | SWP_NOACTIVATE | (g_outlineOpen ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+}
+
+static void SetOutlineWidth(int px) {
+    RECT rc;
+    GetClientRect(g_wnd, &rc);
+    Anchor a = MakeAnchor(g_cw / 2, 0);
+    g_ox = px ? max(Px(120), min(px, max(Px(120), int(rc.right) * 2 / 3))) : 0;
+    g_cw = rc.right - g_ox;
+    g_ch = rc.bottom;
+    a.cx = g_cw / 2;
+    PlaceOutline();
+    Layout(a);
+    PlaceSearchBar();
+    InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void ThemeOutline() {
+    if (!g_tree) return;
+    ThemeControl(g_tree, g_dark);
+    TreeView_SetBkColor(g_tree, g_dark ? RGB(32, 33, 36) : CLR_INVALID);
+    TreeView_SetTextColor(g_tree, g_dark ? RGB(225, 225, 225) : CLR_INVALID);
+}
+
+static void CloseOutline() {
+    if (!g_outlineOpen) return;
+    g_outlineOpen = false;
+    SetFocus(g_wnd);
+    SetOutlineWidth(0);
+}
+
+static void OnOutline() {
+    g_outline = g_eng.Outline();
+    bool asked = g_outlineAsked;
+    g_outlineAsked = false;
+    if (g_outline.empty()) {
+        CloseOutline();
+        if (asked) ShowHint(L"This PDF has no table of contents.");
+        return;
+    }
+    if (!g_tree) {
+        INITCOMMONCONTROLSEX ic{sizeof ic, ICC_TREEVIEW_CLASSES};
+        InitCommonControlsEx(&ic);
+        g_tree = CreateWindowExW(0, WC_TREEVIEWW, L"Contents", WS_CHILD | WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS |
+                                 TVS_FULLROWSELECT | TVS_TRACKSELECT, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
+        ThemeOutline();
+    }
+    g_fillingTree = true;
+    SendMessageW(g_tree, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_tree, WM_SETFONT, WPARAM(UiFont()), FALSE);
+    TreeView_DeleteAllItems(g_tree);
+    std::vector<HTREEITEM> parents{TVI_ROOT}, last{nullptr};
+    int roots = 0;
+    for (size_t i = 0; i < g_outline.size(); i++) {
+        const OutlineItem& o = g_outline[i];
+        parents.resize(o.level + 1);
+        last.resize(o.level + 1);
+        roots += !o.level;
+        TVINSERTSTRUCTW t{};
+        t.hParent = parents[o.level];
+        t.hInsertAfter = last[o.level] ? last[o.level] : TVI_FIRST;  // TVI_LAST would walk the list every time
+        t.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
+        t.item.pszText = const_cast<wchar_t*>(o.title.c_str());
+        t.item.lParam = i;
+        t.item.cChildren = i + 1 < g_outline.size() && g_outline[i + 1].level > o.level;
+        HTREEITEM h = TreeView_InsertItem(g_tree, &t);
+        last[o.level] = h;
+        parents.push_back(h);
+        last.push_back(nullptr);
+    }
+    if (roots == 1) TreeView_Expand(g_tree, TreeView_GetRoot(g_tree), TVE_EXPAND);
+    SendMessageW(g_tree, WM_SETREDRAW, TRUE, 0);
+    g_fillingTree = false;
+    g_outlineOpen = true;
+    SetOutlineWidth(Px(GetSetting(L"ContentsWidth", 260)));
+    if (asked) SetFocus(g_tree);
+}
+
+static void ToggleOutline() {
+    if (g_outlineOpen) { CloseOutline(); return; }
+    g_outlineAsked = true;
+    g_eng.LoadOutline();
+}
+
+static LRESULT OnTreeNotify(const NMHDR* n) {
+    if (n->code == TVN_SELCHANGEDW && !g_fillingTree) {
+        auto* t = reinterpret_cast<const NMTREEVIEWW*>(n);
+        size_t i = size_t(t->itemNew.lParam);
+        if (t->action != TVC_UNKNOWN && i < g_outline.size()) {
+            if (g_outline[i].to.page >= 0) JumpTo(g_outline[i].to);
+            else if (!g_outline[i].url.empty() && t->action == TVC_BYMOUSE) OpenUrl(g_outline[i].url);
+        }
+    }
+    return 0;
+}
+
+// ---- view ----
+
+static void Rotate(int by) {
+    int page = CurrentPage();
+    g_rot = (g_rot + by) & 3;
+    Layout({page, 0, double(-Px(8)) / Scale(), 0, 0});
+    GoToPage(page);
+}
+
+static void SetDark(bool on) {
+    g_dark = on;
+    SetSetting(L"Dark", on);
+    ApplyTheme(g_wnd, on);
+    ThemeOutline();
+    UpdateWants();
+    InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
 // ---- printing ----
@@ -494,7 +772,7 @@ static void StartPrinting() {
         return;
     }
     PrintJob job;
-    PrintDialogResult r = ShowPrintDialog(g_wnd, g_inst, g_path.substr(g_path.find_last_of(L"\\/") + 1), PageCount(), CurrentPage(), job);
+    PrintDialogResult r = ShowPrintDialog(g_wnd, g_inst, FileName(g_path), PageCount(), CurrentPage(), job);
     if (r == PRINTDLG_FAILED) {
         std::wstring t = L"The printer could not be used. Check that it is connected and turned on.";
         if (job.error) t += L"\n\nWindows error " + std::to_wstring(job.error);
@@ -530,7 +808,7 @@ static HDC OnePixel(HDC dc, COLORREF color) {
 }
 
 // Highlights glyphs [from, to) of a page shown at r.
-static void PaintRange(HDC dc, const TextLayer& layer, int from, int to, const RECT& r, HDC color, BYTE alpha) {
+static void PaintRange(HDC dc, int page, const TextLayer& layer, int from, int to, const RECT& r, HDC color, BYTE alpha) {
     to = min(to, int(layer.glyphs.size()));
     double k = Scale();
     auto fill = [&](const Glyph& g) {
@@ -542,8 +820,8 @@ static void PaintRange(HDC dc, const TextLayer& layer, int from, int to, const R
     // Join the characters of a line into one box, so the highlight has no seams.
     Glyph run{};
     for (int i = from; i < to; i++) {
-        const Glyph& g = layer.glyphs[i];
-        if (!g.HasBox()) continue;
+        if (!layer.glyphs[i].HasBox()) continue;
+        Glyph g = Seen(layer.glyphs[i], page);
         float h = min(g.b - g.t, run.b - run.t);
         bool sameLine = run.HasBox() && min(g.b, run.b) - max(g.t, run.t) > h * 0.5f;
         if (sameLine && g.l > run.l - 1 && g.l - run.r < h * 1.5f) {
@@ -568,9 +846,9 @@ static void PaintHighlights(HDC dc, int page, const RECT& r) {
     if (g_searchOpen)
         for (auto& m : g_eng.Matches(page)) {
             bool current = g_hasMatch && m.page == g_match.page && m.from == g_match.from;
-            PaintRange(dc, *layer, m.from, m.to, r, current ? orange : yellow, current ? 150 : 110);
+            PaintRange(dc, page, *layer, m.from, m.to, r, current ? orange : yellow, current ? 150 : 110);
         }
-    if (selected) PaintRange(dc, *layer, page == a.page ? a.index : 0, page == b.page ? b.index : INT_MAX, r, blue, 90);
+    if (selected) PaintRange(dc, page, *layer, page == a.page ? a.index : 0, page == b.page ? b.index : INT_MAX, r, blue, 90);
 }
 
 static void PaintSearchBar(HDC dc) {
@@ -606,6 +884,49 @@ static void FinishBench() {
     TerminateProcess(GetCurrentProcess(), 0);
 }
 
+// The message, and below it the files opened lately.
+static void PaintStart(HDC dc) {
+    int shown = min(10, min(int(g_recents.size()), max(0, (g_ch - Px(190)) / Px(46))));
+    RECT m{Px(20), 0, g_cw - Px(20), g_ch}, size = m;
+    DrawTextW(dc, g_message.c_str(), -1, &size, DT_CENTER | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+    int th = size.bottom - size.top, total = th + (shown ? Px(64) + shown * Px(46) : 0);
+    m.top = max(Px(16), (g_ch - total) / 2);
+    DrawTextW(dc, g_message.c_str(), -1, &m, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    g_recentRects.clear();
+    if (!shown) return;
+
+    int w = min(Px(600), g_cw - Px(32)), x = (g_cw - w) / 2, y = m.top + th + Px(36);
+    const COLORREF dim = g_dark ? RGB(150, 152, 156) : RGB(190, 194, 198);
+    const UINT f = DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER;
+    SetTextColor(dc, dim);
+    RECT head{x + Px(12), y, x + w, y + Px(24)};
+    DrawTextW(dc, L"Recent", -1, &head, f);
+    y += Px(28);
+    for (int i = 0; i < shown; i++, y += Px(46)) {
+        RECT row{x, y, x + w, y + Px(44)};
+        g_recentRects.push_back(row);
+        if (i == g_hotRecent) {
+            static HBRUSH hot = CreateSolidBrush(RGB(100, 105, 110)), hotDark = CreateSolidBrush(RGB(66, 68, 72));
+            FillRect(dc, &row, g_dark ? hotDark : hot);
+        }
+        const std::wstring& p = g_recents[i].path;
+        std::wstring name = FileName(p), folder = p.substr(0, p.size() - name.size());
+        RECT a{x + Px(12), y + Px(3), x + w - Px(12), y + Px(23)}, b{x + Px(12), y + Px(21), x + w - Px(12), y + Px(41)};
+        SetTextColor(dc, RGB(245, 245, 245));
+        DrawTextW(dc, name.c_str(), -1, &a, f | DT_END_ELLIPSIS);
+        SetTextColor(dc, dim);
+        DrawTextW(dc, folder.c_str(), -1, &b, f | DT_PATH_ELLIPSIS);
+    }
+    SetTextColor(dc, RGB(240, 240, 240));
+}
+
+static int RecentAt(POINT p) {
+    if (!PageCount() && !g_message.empty())
+        for (size_t i = 0; i < g_recentRects.size(); i++)
+            if (PtInRect(&g_recentRects[i], p)) return int(i);
+    return -1;
+}
+
 static void Paint() {
     PAINTSTRUCT ps;
     HDC wdc = BeginPaint(g_wnd, &ps);
@@ -620,7 +941,9 @@ static void Paint() {
     }
     HDC dc = g_back;
     static HDC src = CreateCompatibleDC(wdc);
-    static HBRUSH bg = CreateSolidBrush(kBackground);
+    static HBRUSH light = CreateSolidBrush(kBackground), darkBg = CreateSolidBrush(kDarkBackground);
+    static HBRUSH darkPaper = CreateSolidBrush(RGB(kDarkPaper, kDarkPaper, kDarkPaper));
+    HBRUSH bg = g_dark ? darkBg : light;
     RECT rc{0, 0, g_cw, g_ch};
     FillRect(dc, &rc, bg);
     SetStretchBltMode(dc, COLORONCOLOR);
@@ -636,9 +959,10 @@ static void Paint() {
             if (!IntersectRect(&vis, &r, &rc)) continue;
             int w = r.right - r.left, h = r.bottom - r.top;
             auto whole = g_eng.Bitmap(i, false);
+            if (whole && whole->rotation != g_rot) whole = nullptr;
             if (!whole || whole->partial) sharp = false;
             if (!whole) {
-                FillRect(dc, &r, HBRUSH(GetStockObject(WHITE_BRUSH)));
+                FillRect(dc, &r, g_dark ? darkPaper : HBRUSH(GetStockObject(WHITE_BRUSH)));
             } else {
                 HGDIOBJ old = SelectObject(src, whole->hbm);
                 if (whole->w == w && whole->h == h)
@@ -648,7 +972,7 @@ static void Paint() {
                 SelectObject(src, old);
             }
             auto part = g_eng.Bitmap(i, true);
-            if (part && part->w == w && part->h == h) {
+            if (part && part->w == w && part->h == h && part->rotation == g_rot && part->dark == g_dark) {
                 const RECT& a = part->area;
                 HGDIOBJ old = SelectObject(src, part->hbm);
                 BitBlt(dc, r.left + a.left, r.top + a.top, a.right - a.left, a.bottom - a.top, src, 0, 0, SRCCOPY);
@@ -657,45 +981,77 @@ static void Paint() {
             PaintHighlights(dc, i, r);
         }
     } else if (!g_message.empty()) {
-        RECT m = rc;
-        InflateRect(&m, -Px(20), 0);
-        RECT size = m;
-        DrawTextW(dc, g_message.c_str(), -1, &size, DT_CENTER | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
-        m.top = (g_ch - (size.bottom - size.top)) / 2;
-        DrawTextW(dc, g_message.c_str(), -1, &m, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        PaintStart(dc);
     }
-    if (!g_hint.empty()) {
+    const std::wstring& hint = g_hint.empty() ? g_hoverUrl : g_hint;
+    if (!hint.empty()) {
         RECT t{};
-        DrawTextW(dc, g_hint.c_str(), -1, &t, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        int w = t.right + Px(28), h = t.bottom + Px(16);
+        DrawTextW(dc, hint.c_str(), -1, &t, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        int w = min(int(t.right) + Px(28), g_cw - Px(16)), h = t.bottom + Px(16);
         RECT b{(g_cw - w) / 2, g_ch - h - Px(20), (g_cw + w) / 2, g_ch - Px(20)};
         static HBRUSH dark = CreateSolidBrush(RGB(32, 33, 36));
         FillRect(dc, &b, dark);
-        DrawTextW(dc, g_hint.c_str(), -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, hint.c_str(), -1, &b, DT_END_ELLIPSIS | DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
     if (g_searchOpen) PaintSearchBar(dc);
-    BitBlt(wdc, 0, 0, g_cw, g_ch, dc, 0, 0, SRCCOPY);
+    BitBlt(wdc, g_ox, 0, g_cw, g_ch, dc, 0, 0, SRCCOPY);
+    if (g_ox) {
+        RECT s{g_ox - SplitterW(), 0, g_ox, g_ch};
+        FillRect(wdc, &s, g_dark ? darkBg : GetSysColorBrush(COLOR_3DFACE));
+    }
     EndPaint(g_wnd, &ps);
     if (sharp && !g_bench.empty()) {
         GdiFlush();
         FinishBench();
     }
+    if (sharp && g_menuSpace) SetTimer(g_wnd, TIMER_MENU, 0, nullptr);
 }
 
 // ---- opening files and dialogs ----
 
 static void OpenFile(const std::wstring& path, const std::string& password = {}) {
-    wchar_t full[32768];
-    DWORD n = GetFullPathNameW(path.c_str(), _countof(full), full, nullptr);
-    g_path = n && n < _countof(full) ? full : path;
+    g_path = path;
     g_sizes.clear();
     g_message.clear();
     g_selA = g_selB = {};
     g_selecting = g_panning = g_hasMatch = false;
     g_pendingFind = 0;
+    g_ocrAll = false;
+    g_hoverUrl.clear();
+    g_history.clear();
+    KillTimer(g_wnd, TIMER_REMEMBER);
     g_eng.Open(g_path, password);
     UpdateTitle();
     InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+// Notes where the open document is being read, for the next time it is opened.
+static void RememberPlace() {
+    if (!PageCount() || !g_bench.empty()) return;
+    Anchor a = MakeAnchor(g_cw / 2, 0);
+    SaveRecent({g_path, a.page, a.x, a.y, g_zoom, int(g_fit), g_rot, g_outlineOpen});
+}
+
+// Opens a document where it was left.
+static void OpenPath(const std::wstring& path) {
+    RememberPlace();
+    static wchar_t full[32768];
+    DWORD n = GetFullPathNameW(path.c_str(), _countof(full), full, nullptr);
+    std::wstring p = n && n < _countof(full) ? full : path;
+    g_fit = Fit::Auto;
+    g_rot = 0;
+    g_reloading = g_outlineRestore = false;
+    for (auto& r : LoadRecents())
+        if (!_wcsicmp(r.path.c_str(), p.c_str())) {
+            g_fit = Fit(r.fit);
+            g_zoom = max(kMinZoom, min(r.zoom, kMaxZoom));
+            g_rot = r.rotation;
+            g_outlineRestore = r.outline;
+            g_reloadAnchor = {r.page, r.x, r.y, 0, 0};
+            g_reloading = true;
+            break;
+        }
+    OpenFile(p);
 }
 
 static void OpenDialog() {
@@ -706,11 +1062,7 @@ static void OpenDialog() {
     o.lpstrFile = file;
     o.nMaxFile = _countof(file);
     o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&o)) {
-        g_reloading = false;
-        g_fit = Fit::Auto;
-        OpenFile(file);
-    }
+    if (GetOpenFileNameW(&o)) OpenPath(file);
 }
 
 struct Input { const wchar_t *title, *label; bool secret; std::wstring value; };
@@ -740,15 +1092,23 @@ static bool Ask(Input& in) {
 }
 
 static void OnOpened(OpenResult r) {
-    std::wstring name = g_path.substr(g_path.find_last_of(L"\\/") + 1);
+    std::wstring name = FileName(g_path);
     g_sizes.clear();
+    if (r != OPEN_OK) {
+        AttachMenu();
+        CloseOutline();
+    }
     switch (r) {
         case OPEN_OK:
             g_sizes = g_eng.Sizes();
             g_hint.clear();
+            g_reloadAnchor.cx = g_cw / 2;
             if (g_reloading) Layout(g_reloadAnchor);
             else Layout({0, 0, -1e6, 0, 0});
             g_reloading = false;
+            if (g_outlineRestore) g_eng.LoadOutline();
+            else CloseOutline();
+            SetTimer(g_wnd, TIMER_REMEMBER, 1500, nullptr);  // later, to stay out of the way of the first page
             if (g_searchOpen) StartSearch(false);
             return;
         case OPEN_PASSWORD: {
@@ -765,10 +1125,13 @@ static void OnOpened(OpenResult r) {
             g_message = name + L" is password protected.\n\nPress F5 to try again.";
             break;
         }
-        case OPEN_NOTFOUND: g_message = L"Can\x2019t read " + name + L".\n\nIt may have been moved, or you may not have permission to open it."; break;
+        case OPEN_NOTFOUND:
+            if (GetFileAttributesW(g_path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) RemoveRecent(g_path);
+            g_message = L"Can\x2019t read " + name + L".\n\nIt may have been moved, or you may not have permission to open it."; break;
         case OPEN_NOENGINE: g_message = L"pdfium.dll is missing.\n\nReinstall StupidPDF."; break;
         default: g_message = L"Can\x2019t open " + name + L".\n\nIt is damaged, or not a PDF."; break;
     }
+    g_recents = LoadRecents();
     UpdateTitle();
     InvalidateRect(g_wnd, nullptr, FALSE);
 }
@@ -783,11 +1146,13 @@ static void ToggleFullScreen(bool off = false) {
         MONITORINFO mi{sizeof mi};
         GetWindowPlacement(g_wnd, &old);
         GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTONEAREST), &mi);
+        SetMenu(g_wnd, nullptr);
         SetWindowLongW(g_wnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
         RECT r = mi.rcMonitor;
         SetWindowPos(g_wnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     } else {
         SetWindowLongW(g_wnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+        SetMenu(g_wnd, g_menu);
         SetWindowPlacement(g_wnd, &old);
         SetWindowPos(g_wnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
@@ -796,8 +1161,33 @@ static void ToggleFullScreen(bool off = false) {
 static void Command(int id) {
     int page = CurrentPage(), line = Px(48);
     LONGLONG screen = max(1, g_ch - Px(40));
+    if (id >= ID_RECENT && id < ID_RECENT + int(g_recents.size())) {
+        OpenPath(std::wstring(g_recents[id - ID_RECENT].path));
+        return;
+    }
     switch (id) {
         case ID_OPEN: OpenDialog(); return;
+        case ID_CLEARRECENT:
+            ClearRecents();
+            g_recents.clear();
+            InvalidateRect(g_wnd, nullptr, FALSE);
+            return;
+        case ID_DARK: SetDark(!g_dark); return;
+        case ID_KEYS:
+            MessageBoxW(g_wnd,
+                        L"Ctrl+O\tOpen\nCtrl+P\tPrint\nF5\tReload the file\nCtrl+W\tClose\n\n"
+                        L"Ctrl+F\tFind, then Enter or Shift+Enter\nCtrl+C\tCopy the selected text\nCtrl+A\tSelect all\n"
+                        L"Ctrl+R\tRecognize text on this page\nCtrl+Shift+R\tRecognize text in the whole document\n\n"
+                        L"Left, Right\tPrevious, next page\nCtrl+G\tGo to page\nAlt+Left\tBack to before a jump\nF9\tTable of contents\n\n"
+                        L"Ctrl+wheel\tZoom\nCtrl+0, 1, 2\tActual size, fit width, fit page\nCtrl+Left, Right\tRotate\nCtrl+D\tDark mode\nF11\tFull screen",
+                        L"Keyboard shortcuts", MB_OK);
+            return;
+        case ID_ABOUT:
+            MessageBoxW(g_wnd,
+                        L"StupidPDF " VERSION_TEXT L"\nA fast PDF viewer.\n\n\x00A9 2027 DevelMagic s.r.o.\nApache License 2.0\n"
+                        L"https://github.com/mejmo/StupidPDF\n\nBuilt with PDFium. The licenses are in the program\x2019s folder.",
+                        L"About StupidPDF", MB_OK);
+            return;
         case ID_CLOSE: PostMessageW(g_wnd, WM_CLOSE, 0, 0); return;
         case ID_FULLSCREEN: ToggleFullScreen(); return;
         case ID_RELOAD:
@@ -805,12 +1195,17 @@ static void Command(int id) {
             if (PageCount()) {
                 g_reloading = true;
                 g_reloadAnchor = MakeAnchor(g_cw / 2, 0);
+                g_outlineRestore = g_outlineOpen;
             }
             OpenFile(g_path);
             return;
         case ID_ESCAPE:
             if (g_printing) {
                 g_eng.CancelPrint();
+            } else if (g_ocrAll) {
+                g_ocrAll = false;
+                g_eng.CancelOcr();
+                ShowHint(L"Stopped. Pages recognized so far can be searched and copied.");
             } else if (g_searchOpen) {
                 CloseSearch();
             } else if (HasSelection()) {
@@ -841,6 +1236,13 @@ static void Command(int id) {
             g_selB = {PageCount() - 1, INT_MAX};
             InvalidateRect(g_wnd, nullptr, FALSE);
             break;
+        case ID_OCRALL: StartOcrAll(); break;
+        case ID_OUTLINE: ToggleOutline(); break;
+        case ID_BACK: GoBack(); break;
+        case ID_ROTATELEFT: Rotate(-1); break;
+        case ID_ROTATERIGHT: Rotate(1); break;
+        case ID_NEXTPAGE: GoToPage(page + 1); break;
+        case ID_PREVPAGE: PreviousPage(); break;
         case ID_OCR: StartOcr(g_menuPage >= 0 ? g_menuPage : page); break;
         case ID_ZOOMIN: SetZoom(g_zoom * 1.25, g_cw / 2, g_ch / 2); break;
         case ID_ZOOMOUT: SetZoom(g_zoom / 1.25, g_cw / 2, g_ch / 2); break;
@@ -852,7 +1254,10 @@ static void Command(int id) {
             Input in{L"Go to page", label.c_str(), false};
             if (Ask(in)) {
                 int n = _wtoi(in.value.c_str());
-                if (n > 0) GoToPage(n - 1);
+                if (n > 0) {
+                    Remember();
+                    GoToPage(n - 1);
+                }
             }
             break;
         }
@@ -879,6 +1284,60 @@ static void Command(int id) {
     }
 }
 
+static void FillLanguages(HMENU m) {
+    while (DeleteMenu(m, 0, MF_BYPOSITION)) {}
+    for (size_t i = 0; i < Languages().size(); i++)
+        AppendMenuW(m, MF_STRING | (i == CurrentLanguage() ? MF_CHECKED : 0), ID_OCR_LANGUAGE + i, Languages()[i].name.c_str());
+    if (Languages().empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"(no OCR languages installed)");
+}
+
+// Brings a menu up to date just before it opens.
+static void PrepareMenu(HMENU m) {
+    HMENU file = GetSubMenu(g_menu, 0), edit = GetSubMenu(g_menu, 1);
+    auto submenu = [](HMENU parent) {
+        for (int i = 0, n = GetMenuItemCount(parent); i < n; i++)
+            if (HMENU s = GetSubMenu(parent, i)) return s;
+        return HMENU(nullptr);
+    };
+    if (m == submenu(edit)) {
+        FillLanguages(m);
+    } else if (m == submenu(file)) {
+        g_recents = LoadRecents();
+        while (DeleteMenu(m, 0, MF_BYPOSITION)) {}
+        for (int i = 0; i < min(10, int(g_recents.size())); i++) {
+            std::wstring t;
+            for (wchar_t c : g_recents[i].path) t += c == L'&' ? std::wstring(L"&&") : std::wstring(1, c);
+            if (t.size() > 90) t = t.substr(0, 30) + L"\x2026" + t.substr(t.size() - 58);
+            if (i < 9) t = L"&" + std::to_wstring(i + 1) + L"  " + t;
+            AppendMenuW(m, MF_STRING, ID_RECENT + i, t.c_str());
+        }
+        if (g_recents.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"(none)");
+        else {
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, ID_CLEARRECENT, L"&Clear this list");
+        }
+    }
+    bool doc = PageCount() > 0;
+    for (int i = 0, n = GetMenuItemCount(m); i < n; i++) {
+        int id = int(GetMenuItemID(m, i));
+        bool on = doc, check = false;
+        switch (id) {
+            case ID_OPEN: case ID_CLOSE: case ID_FULLSCREEN: case ID_KEYS: case ID_ABOUT: on = true; break;
+            case ID_RELOAD: on = !g_path.empty(); break;
+            case ID_DARK: on = true; check = g_dark; break;
+            case ID_COPY: on = HasSelection(); break;
+            case ID_BACK: on = doc && !g_history.empty(); break;
+            case ID_OUTLINE: check = g_outlineOpen; break;
+            case ID_FITWIDTH: check = doc && g_fit == Fit::Width; break;
+            case ID_FITPAGE: check = doc && g_fit == Fit::Page; break;
+            case ID_OCRALL: on = doc && !g_ocrAll; break;
+            default: if (id < ID_OPEN || id >= ID_OCR_LANGUAGE) continue;  // separators, submenus and lists
+        }
+        EnableMenuItem(m, i, MF_BYPOSITION | (on ? MF_ENABLED : MF_GRAYED));
+        CheckMenuItem(m, i, MF_BYPOSITION | (check ? MF_CHECKED : MF_UNCHECKED));
+    }
+}
+
 static void ContextMenu(int x, int y) {
     bool doc = PageCount() > 0;
     HMENU m = CreatePopupMenu();
@@ -889,8 +1348,7 @@ static void ContextMenu(int x, int y) {
     add(ID_OCR, L"&Recognize text on this page\tCtrl+R", doc);
     if (doc && Languages().size() > 1) {
         HMENU sub = CreatePopupMenu();
-        for (size_t i = 0; i < Languages().size(); i++)
-            AppendMenuW(sub, MF_STRING | (i == CurrentLanguage() ? MF_CHECKED : 0), ID_OCR_LANGUAGE + i, Languages()[i].name.c_str());
+        FillLanguages(sub);
         AppendMenuW(m, MF_POPUP, UINT_PTR(sub), L"Recognize text &in");
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -903,13 +1361,12 @@ static void ContextMenu(int x, int y) {
     add(ID_OPEN, L"&Open\x2026\tCtrl+O", true);
     add(ID_PRINT, L"&Print\x2026\tCtrl+P", doc);
     if (x == -1 && y == -1) {  // from the keyboard
-        POINT p{g_cw / 2, g_ch / 2};
+        POINT p{g_ox + g_cw / 2, g_ch / 2};
         ClientToScreen(g_wnd, &p);
         x = p.x;
         y = p.y;
     }
-    POINT p{x, y};
-    ScreenToClient(g_wnd, &p);
+    POINT p = ViewPoint(x, y);
     int page = doc ? PageAt(g_sy + p.y) : -1;
     int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, g_wnd, nullptr);
     DestroyMenu(m);
@@ -952,16 +1409,39 @@ static void DragSelect(int x, int y) {
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_dark && DarkMenuBar(h, msg, wp, lp)) return 0;
     int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+    if (msg >= WM_MOUSEFIRST && msg <= WM_MBUTTONDBLCLK) mx -= g_ox;  // from here on in the document area
     switch (msg) {
+        case WM_NCPAINT:
+        case WM_NCACTIVATE: {
+            LRESULT r = DefWindowProcW(h, msg, wp, lp);
+            if (g_menuSpace) PaintMenuSpace();
+            else if (g_dark) DarkMenuLine(h);
+            return r;
+        }
+        case WM_NCCALCSIZE: {
+            LRESULT r = DefWindowProcW(h, msg, wp, lp);
+            // The first rectangle is the client area in both forms of this message.
+            if (g_menuSpace && !IsIconic(h)) reinterpret_cast<RECT*>(lp)->top += g_menuSpace;
+            return r;
+        }
+        case WM_INITMENUPOPUP:
+            if (!HIWORD(lp)) PrepareMenu(HMENU(wp));
+            return 0;
+        case WM_NOTIFY:
+            if (reinterpret_cast<NMHDR*>(lp)->hwndFrom == g_tree) return OnTreeNotify(reinterpret_cast<NMHDR*>(lp));
+            break;
         case WM_PAINT: Paint(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE: {
             if (wp == SIZE_MINIMIZED || g_inLayout) return 0;
             Anchor a = MakeAnchor(g_cw / 2, 0);
-            g_cw = LOWORD(lp);
+            if (g_ox) g_ox = min(g_ox, max(Px(120), LOWORD(lp) * 2 / 3));
+            g_cw = max(1, LOWORD(lp) - g_ox);
             g_ch = HIWORD(lp);
             a.cx = g_cw / 2;
+            PlaceOutline();
             Layout(a);
             PlaceSearchBar();
             InvalidateRect(h, nullptr, FALSE);
@@ -969,7 +1449,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DPICHANGED: {
             Anchor a = MakeAnchor(g_cw / 2, 0);
+            if (g_ox) g_ox = MulDiv(g_ox, LOWORD(wp), g_dpi);
             g_dpi = LOWORD(wp);
+            if (g_tree) SendMessageW(g_tree, WM_SETFONT, WPARAM(UiFont()), TRUE);
             auto* r = reinterpret_cast<RECT*>(lp);
             Layout(a);
             SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -985,7 +1467,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             else if (HWND(lp) == g_edit && HIWORD(wp) == EN_CHANGE) StartSearch(true);
             return 0;
         case WM_CONTEXTMENU:
-            if (!g_selecting) ContextMenu(mx, my);
+            if (HWND(wp) == h && !g_selecting) ContextMenu(mx, my);
             return 0;
 
         case WM_VSCROLL:
@@ -1014,8 +1496,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!PageCount()) return 0;
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             if (msg == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)) {
-                POINT p{mx, my};
-                ScreenToClient(h, &p);
+                POINT p = ViewPoint(GET_X_LPARAM(lp), my);
                 SetZoom(g_zoom * pow(1.2, delta / 120.0), p.x, p.y);
                 return 0;
             }
@@ -1027,8 +1508,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             else if (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) ScrollTo(g_sx - by, g_sy);
             else ScrollTo(g_sx, g_sy - by);
             if (g_selecting) {
-                POINT p{mx, my};
-                ScreenToClient(h, &p);
+                POINT p = ViewPoint(GET_X_LPARAM(lp), my);
                 DragSelect(p.x, p.y);
             }
             return 0;
@@ -1036,8 +1516,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_LBUTTONDOWN: {
             SetFocus(h);
-            if (!PageCount() || g_panning) return 0;
+            if (g_ox && mx < 0) {  // the splitter
+                g_splitting = true;
+                SetCapture(h);
+                return 0;
+            }
             POINT at{mx, my};
+            if (int i = RecentAt(at); i >= 0) {
+                OpenPath(std::wstring(g_recents[i].path));
+                return 0;
+            }
+            if (!PageCount() || g_panning) return 0;
             if (SearchBar bar = BarLayout(); g_searchOpen && PtInRect(&bar.all, at)) {
                 if (PtInRect(&bar.close, at)) { CloseSearch(); return 0; }
                 SetFocus(g_edit);
@@ -1047,7 +1536,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             TextPos p = HitText(mx, my);
             auto layer = g_eng.Text(p.page);
-            if (layer && !layer->HasText()) ShowHint(L"This page has no text to select. Press Ctrl+R to recognize it.");
+            g_downOnLink = !(wp & MK_SHIFT) && LinkAt(mx, my, g_downLink);
+            g_downAt = at;
+            if (layer && !layer->HasText() && !g_downOnLink) ShowHint(L"This page has no text to select. Press Ctrl+R to recognize it.");
             if (!(wp & MK_SHIFT)) g_selA = p;
             g_selB = p;
             g_selecting = true;
@@ -1075,15 +1566,28 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
             return 0;
         case WM_MOUSEMOVE:
-            if (g_selecting) DragSelect(mx, my);
+            if (g_splitting) SetOutlineWidth(mx + g_ox + SplitterW() / 2);
+            else if (g_selecting) DragSelect(mx, my);
             else if (g_panning) ScrollTo(g_panX + g_panFrom.x - mx, g_panY + g_panFrom.y - my);
+            else if (int i = RecentAt({mx, my}); i != g_hotRecent) {
+                g_hotRecent = i;
+                InvalidateRect(h, nullptr, FALSE);
+            }
             return 0;
         case WM_LBUTTONUP:
         case WM_MBUTTONUP:
-            if (msg == WM_LBUTTONUP ? g_selecting : g_panning) ReleaseCapture();
+            if (msg == WM_LBUTTONUP && g_splitting) {
+                SetSetting(L"ContentsWidth", MulDiv(g_ox, 96, g_dpi));
+                ReleaseCapture();
+            } else if (msg == WM_LBUTTONUP ? g_selecting : g_panning) {
+                bool click = msg == WM_LBUTTONUP && g_downOnLink && abs(mx - g_downAt.x) < Px(4) && abs(my - g_downAt.y) < Px(4);
+                ReleaseCapture();
+                g_downOnLink = false;
+                if (click) Follow(Link(g_downLink));
+            }
             return 0;
         case WM_CAPTURECHANGED:
-            g_selecting = g_panning = false;
+            g_selecting = g_panning = g_splitting = false;
             KillTimer(h, TIMER_DRAG);
             return 0;
         case WM_TIMER:
@@ -1091,10 +1595,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(h, TIMER_HINT);
                 g_hint.clear();
                 InvalidateRect(h, nullptr, FALSE);
+            } else if (wp == TIMER_MENU) {
+                AttachMenu();
+            } else if (wp == TIMER_REMEMBER) {
+                KillTimer(h, TIMER_REMEMBER);
+                RememberPlace();
             } else if (wp == TIMER_DRAG && g_selecting) {  // scroll while dragging past the edge
-                POINT p;
-                GetCursorPos(&p);
-                ScreenToClient(h, &p);
+                POINT p = CursorPoint();
                 int dy = p.y < 0 ? p.y : p.y > g_ch ? p.y - g_ch : 0;
                 int dx = p.x < 0 ? p.x : p.x > g_cw ? p.x - g_cw : 0;
                 if (dx || dy) {
@@ -1105,12 +1612,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_SETCURSOR:
             if (HWND(wp) == h && LOWORD(lp) == HTCLIENT) {
-                POINT p;
-                GetCursorPos(&p);
-                ScreenToClient(h, &p);
+                POINT p = CursorPoint();
+                if (g_ox && p.x < 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
                 RECT bar = BarLayout().all;
                 bool overBar = g_searchOpen && PtInRect(&bar, p);
-                SetCursor(LoadCursorW(nullptr, g_selecting || (OverText(p.x, p.y) && !overBar) ? IDC_IBEAM : IDC_ARROW));
+                Hover(p);
+                bool hand = g_overLink || RecentAt(p) >= 0;
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : g_selecting || (OverText(p.x, p.y) && !overBar) ? IDC_IBEAM : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -1118,9 +1629,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DROPFILES: {
             wchar_t file[32768];
             if (DragQueryFileW(HDROP(wp), 0, file, _countof(file))) {
-                g_reloading = false;
-                g_fit = Fit::Auto;
-                OpenFile(file);
+                OpenPath(file);
                 SetForegroundWindow(h);
             }
             DragFinish(HDROP(wp));
@@ -1141,6 +1650,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ENG_TEXT: InvalidateRect(h, nullptr, FALSE); return 0;
         case WM_ENG_PRINT: OnPrint(PrintState(wp), int(lp >> 32), int(lp & 0xFFFFFFFF)); return 0;
         case WM_ENG_FOUND: OnFound(); return 0;
+        case WM_ENG_OUTLINE: OnOutline(); return 0;
+        case WM_ENG_GOTO: OnGoTo(int(wp), int(lp >> 32), int(lp & 0xFFFFFFFF)); return 0;
+        case WM_ENG_OCRALL:
+            if (!g_ocrAll) return 0;
+            if (int(wp) < int(lp)) {
+                ShowHint(L"Recognizing text: page " + std::to_wstring(wp) + L" of " + std::to_wstring(lp) + L"\x2026  (Esc to cancel)", 0);
+                return 0;
+            }
+            g_ocrAll = false;
+            if (g_searchOpen) StartSearch(false);
+            ShowHint(L"Text recognized in the whole document.", 5000);
+            return 0;
         case WM_ENG_COPIED: {
             std::unique_ptr<std::wstring> s(reinterpret_cast<std::wstring*>(lp));
             PutOnClipboard(*s);
@@ -1160,6 +1681,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_CLOSE:
+            RememberPlace();
             SavePlacement();
             // Nothing else needs saving: leave at once rather than unwind the worker thread.
             ShowWindow(h, SW_HIDE);
@@ -1170,7 +1692,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             TerminateProcess(GetCurrentProcess(), 0);
             return 0;
         case WM_ENDSESSION:
-            if (wp) SavePlacement();
+            if (wp) {
+                RememberPlace();
+                SavePlacement();
+            }
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -1201,21 +1726,32 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                             CW_USEDEFAULT, CW_USEDEFAULT, nullptr, nullptr, inst, nullptr);
     if (!g_wnd) return 1;
     g_dpi = GetDpiForWindow(g_wnd);
+    g_menuSpace = GetSystemMetricsForDpi(SM_CYMENU, g_dpi);
+    g_dark = GetSetting(L"Dark", 0) != 0;
+    if (g_dark) ApplyTheme(g_wnd, true);
 
     // The document loads while Windows is still busy showing the window.
     g_eng.Start(g_wnd);
-    if (!file.empty()) OpenFile(file);
+    if (!file.empty()) OpenPath(file);
     else {
         g_message = L"Drop a PDF here, or press Ctrl+O to open one.";
+        g_recents = LoadRecents();
         EnableScrollBar(g_wnd, SB_VERT, ESB_DISABLE_BOTH);
+        AttachMenu();
     }
+    if (g_menuSpace) SetTimer(g_wnd, TIMER_MENU, 400, nullptr);  // in case the first page is a slow one
     ShowFirst(show);
 
     HACCEL accel = LoadAcceleratorsW(inst, MAKEINTRESOURCEW(IDR_ACCEL));
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-        bool typing = g_edit && m.hwnd == g_edit;
-        if (typing && SearchKey(m)) continue;
+        bool inTree = g_tree && m.hwnd == g_tree;
+        bool typing = inTree || (g_edit && m.hwnd == g_edit);
+        if (typing && !inTree && SearchKey(m)) continue;
+        if (inTree && m.message == WM_KEYDOWN && (m.wParam == VK_ESCAPE || m.wParam == VK_RETURN)) {
+            SetFocus(g_wnd);
+            continue;
+        }
         if ((!typing || IsGlobalKey(m)) && TranslateAcceleratorW(g_wnd, accel, &m)) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);
