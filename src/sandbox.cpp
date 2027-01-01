@@ -149,6 +149,25 @@ static HANDLE LesserToken() {
     return less;
 }
 
+// Lets a process open its own token, as text recognition does. That of an administrator would only be open to other
+// administrators, which the sandbox isn't any more. Other sandboxes can't get to it, as they can't open the process.
+static bool OpenOwnToken(HANDLE process, PSID container) {
+    HANDLE token = nullptr;
+    LPWSTR sid = nullptr;
+    bool ok = false;
+    DWORD error = 0;
+    if (OpenProcessToken(process, READ_CONTROL | WRITE_DAC, &token) && ConvertSidToStringSidW(container, &sid)) {
+        Access access(L"(A;;GA;;;" + std::wstring(sid) + L")");
+        ok = !access.error && SetKernelObjectSecurity(token, DACL_SECURITY_INFORMATION, access.attributes.lpSecurityDescriptor);
+        error = access.error;
+    }
+    if (!error) error = GetLastError();
+    if (token) CloseHandle(token);
+    if (sid) LocalFree(sid);
+    SetLastError(error);
+    return ok;
+}
+
 // The complete one, for a thread that is still suspended. Windows can only make it once there is a process in the container.
 static bool LendToken(HANDLE thread, [[maybe_unused]] SECURITY_CAPABILITIES& container) {
     HANDLE user = nullptr, inside = nullptr, lent = nullptr;
@@ -310,7 +329,7 @@ void Sandbox::Start() {
     if (!ok) fail(error);
     process = pi.hProcess;
     id = pi.dwProcessId;
-    ok = LendToken(pi.hThread, container) && ResumeThread(pi.hThread) != DWORD(-1);
+    ok = OpenOwnToken(process, container.AppContainerSid) && LendToken(pi.hThread, container) && ResumeThread(pi.hThread) != DWORD(-1);
     error = ok ? 0 : GetLastError();
     CloseHandle(pi.hThread);
     if (!ok) fail(error);
@@ -434,7 +453,7 @@ int SandboxMain() {
 #ifndef SANDBOX_UNCONFINED
     if (!InContainer(GetCurrentProcess()) || !CloseToOthers()) return 2;
 #endif
-    // See LendToken. Not before the above: for an administrator, what remains can't open the process's own token.
+    // See LendToken.
     if (!RevertToSelf()) return 2;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     HANDLE handles[3];
