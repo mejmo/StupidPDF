@@ -858,6 +858,7 @@ static void OnOutline() {
     g_staleItems = g_treeItems.size();
     FillTree();
     g_outlineOpen = true;
+    FollowOutline();  // before any key arrives, which would start from another entry
     SetOutlineWidth(Px(GetSetting(L"ContentsWidth", 260)));
     if (asked) SetFocus(g_tree);
 }
@@ -885,6 +886,7 @@ static LRESULT OnTreeNotify(const NMHDR* n) {
         auto* t = reinterpret_cast<const NMTREEVIEWW*>(n);
         size_t i = size_t(t->itemNew.lParam);
         if (t->action != TVC_UNKNOWN && i < g_outline.size()) {
+            g_outlinePage = CurrentPage();  // stay on this entry until the jump has been made
             if (g_outline[i].to.page >= 0) JumpTo(g_outline[i].to);
             else if (!g_outline[i].url.empty() && t->action == TVC_BYMOUSE) OpenUrl(g_outline[i].url);
         }
