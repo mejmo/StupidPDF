@@ -67,4 +67,4 @@
 #define ID_AUTOUPDATE 243
 #define ID_RECENT 400  // + index of the file
 
-#define VERSION_TEXT "1.4.0"
+#define VERSION_TEXT "1.5.0"
