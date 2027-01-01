@@ -5,13 +5,20 @@
   </picture>
 </p>
 
-<p align="center">A PDF viewer for Windows that opens before you notice. No accounts, no editing, no nonsense.</p>
+<h2 align="center">⚡ Opens a PDF in about 50 milliseconds</h2>
+
+<p align="center">
+  From starting the program to the first page fully drawn. A 1,000-page book opens as fast as a letter.<br>
+  A PDF viewer for Windows with no accounts, no editing and no nonsense.
+</p>
 
 <p align="center">
   <a href="https://github.com/mejmo/StupidPDF/actions/workflows/build.yml"><img src="https://github.com/mejmo/StupidPDF/actions/workflows/build.yml/badge.svg?branch=main" alt="Build"></a>
+  <a href="#performance"><img src="https://img.shields.io/badge/startup-~50%20ms-e5383b" alt="Startup: about 50 ms"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599c?logo=cplusplus" alt="C++20">
   <img src="https://img.shields.io/badge/engine-PDFium-4285f4" alt="PDFium engine">
+  <a href="https://github.com/mejmo/StupidPDF/releases/latest"><img src="https://img.shields.io/github/v/release/mejmo/StupidPDF" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/installer-5%20MB-2ea44f" alt="5 MB installer">
 </p>
 
