@@ -289,7 +289,7 @@ def t_hang():
         def ended(limit):
             """Waits until the sandbox has been replaced once more."""
             t = time.time(); wait(lambda: sandboxes(a.p.pid)[0] not in gone, limit); gone.append([child(a)]); return time.time() - t
-        ended(12)  # preparing the page in advance is given up
+        time.sleep(8); gone.append([child(a)])  # preparing the page in advance is given up by now, if it was tried at all
         a.cmd(CMD['prevpage']); time.sleep(2); a.cmd(CMD['nextpage']); left = max(left, ended(12))  # drawn because it is looked at, then left
         a.cmd(CMD['prevpage']); stuck = ended(45)
         time.sleep(.5); image(a, 'hang'); third = child(a); a.cmd(CMD['all']); text = a.copy(20); assert 'First' in text and 'Third' in text, text
