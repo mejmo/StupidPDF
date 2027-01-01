@@ -79,15 +79,7 @@ static void MakeFonts(HDC dc, UINT dpi) {
     auto make = [](int px, const wchar_t* face) {
         return CreateFontW(-Px(px), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
     };
-    g_icons = make(20, L"Segoe Fluent Icons");  // Windows 11
-    wchar_t face[LF_FACESIZE] = L"";
-    HGDIOBJ old = SelectObject(dc, g_icons);
-    GetTextFaceW(dc, _countof(face), face);
-    SelectObject(dc, old);
-    if (lstrcmpiW(face, L"Segoe Fluent Icons")) {
-        DeleteObject(g_icons);
-        g_icons = make(20, L"Segoe MDL2 Assets");  // Windows 10, same codes
-    }
+    g_icons = IconFont(dc, Px(20));
     g_small = make(12, L"Segoe UI");
     g_text = make(14, L"Segoe UI");
 }
@@ -139,23 +131,6 @@ static void Arrange(HDC dc, int width, int height) {
         x -= widths[i];
         set(i, x);
     }
-}
-
-// GDI has no smooth corners.
-static void FillRound(DWORD* bits, int bw, int bh, RECT r, int radius, COLORREF color) {
-    GdiFlush();
-    for (int y = max(0, int(r.top)); y < min(bh, int(r.bottom)); y++)
-        for (int x = max(0, int(r.left)); x < min(bw, int(r.right)); x++) {
-            double dx = max({r.left + radius - x - 0.5, x + 0.5 - (r.right - radius), 0.0});
-            double dy = max({r.top + radius - y - 0.5, y + 0.5 - (r.bottom - radius), 0.0});
-            double a = min(1.0, max(0.0, radius - std::sqrt(dx * dx + dy * dy) + 0.5));
-            DWORD& p = bits[size_t(y) * bw + x];
-            auto mix = [&](int shift, int to) {
-                int from = p >> shift & 255;
-                return DWORD(from + (to - from) * a + 0.5) << shift;
-            };
-            p = mix(16, GetRValue(color)) | mix(8, GetGValue(color)) | mix(0, GetBValue(color));
-        }
 }
 
 static bool Enabled(int i) { return g_state.pages || !kItems[i].document; }

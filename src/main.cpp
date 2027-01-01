@@ -64,6 +64,7 @@ static bool g_outlineOpen, g_outlineAsked, g_outlineRestore, g_fillingTree;
 static std::vector<HTREEITEM> g_treeItems;  // as inserted: parents before their children
 static size_t g_staleItems;                 // how many of them belong to the previous contents
 static bool g_splitting;
+static int g_outlinePage = -1;  // the page whose entry is marked
 
 // Links
 static bool g_overLink, g_downOnLink;
@@ -608,6 +609,7 @@ static void OnGoTo(int page, int x, int y) {
     int px = int((max(g_docW, g_cw) - PageW(page)) / 2 + g.l * Scale());
     if (px < g_sx || px > g_sx + g_cw * 3 / 4) sx = px - Px(40);
     ScrollTo(sx, top - Px(8));
+    g_outlinePage = CurrentPage();  // what was clicked stays marked, even if the end of the document is in the way
 }
 
 static void OpenUrl(const std::wstring& url) {
@@ -670,7 +672,8 @@ static void PlaceOutline() {
     if (!g_tree) return;
     RECT rc;
     GetClientRect(g_wnd, &rc);
-    SetWindowPos(g_tree, nullptr, 0, 0, max(0, g_ox - SplitterW()), rc.bottom, SWP_NOZORDER | SWP_NOACTIVATE | (g_outlineOpen ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    int top = Px(6);
+    SetWindowPos(g_tree, nullptr, 0, top, max(0, g_ox - SplitterW()), max(0, int(rc.bottom) - top), SWP_NOZORDER | SWP_NOACTIVATE | (g_outlineOpen ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 }
 
 static void SetOutlineWidth(int px) {
@@ -687,11 +690,102 @@ static void SetOutlineWidth(int px) {
     InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
-static void ThemeOutline() {
+static COLORREF PanelColor() { return g_dark ? RGB(32, 33, 36) : RGB(255, 255, 255); }
+
+static void StyleOutline() {
     if (!g_tree) return;
     ThemeControl(g_tree, g_dark);
-    TreeView_SetBkColor(g_tree, g_dark ? RGB(32, 33, 36) : CLR_INVALID);
-    TreeView_SetTextColor(g_tree, g_dark ? RGB(225, 225, 225) : CLR_INVALID);
+    TreeView_SetBkColor(g_tree, PanelColor());
+    SendMessageW(g_tree, WM_SETFONT, WPARAM(UiFont()), FALSE);
+    TreeView_SetItemHeight(g_tree, Px(30));
+    TreeView_SetIndent(g_tree, Px(18));
+    InvalidateRect(g_tree, nullptr, FALSE);
+}
+
+// One entry of the contents, in the style of the toolbar.
+static LRESULT PaintOutlineItem(const NMTVCUSTOMDRAW* n) {
+    if (n->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (n->nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+    auto item = HTREEITEM(n->nmcd.dwItemSpec);
+    size_t i = size_t(n->nmcd.lItemlParam);
+    RECT row, text;
+    if (g_staleItems || i >= g_outline.size() || !TreeView_GetItemRect(g_tree, item, &row, FALSE) || !TreeView_GetItemRect(g_tree, item, &text, TRUE))
+        return CDRF_DODEFAULT;
+    static HDC mem = CreateCompatibleDC(nullptr);
+    static HBITMAP bmp;
+    static DWORD* bits;
+    static int bw, bh, dpi;
+    static HFONT bold, arrows;
+    int w = row.right - row.left, h = row.bottom - row.top;
+    if (w <= 0 || h <= 0) return CDRF_SKIPDEFAULT;
+    if (w != bw || h != bh) {
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof bi.bmiHeader, w, -h, 1, 32, BI_RGB};
+        void* p = nullptr;
+        HBITMAP b = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &p, nullptr, 0);
+        if (!b) return CDRF_DODEFAULT;
+        SelectObject(mem, b);
+        if (bmp) DeleteObject(bmp);
+        bmp = b;
+        bits = static_cast<DWORD*>(p);
+        bw = w;
+        bh = h;
+    }
+    if (dpi != g_dpi) {
+        SelectObject(mem, GetStockObject(SYSTEM_FONT));
+        if (bold) DeleteObject(bold);
+        if (arrows) DeleteObject(arrows);
+        LOGFONTW f;
+        GetObjectW(UiFont(), sizeof f, &f);
+        f.lfWeight = FW_SEMIBOLD;
+        bold = CreateFontIndirectW(&f);
+        arrows = IconFont(mem, Px(10));
+        dpi = g_dpi;
+    }
+    bool current = TreeView_GetSelection(g_tree) == item, hot = (n->nmcd.uItemState & CDIS_HOT) != 0;
+    COLORREF ink = g_dark ? RGB(240, 240, 241) : RGB(27, 28, 31), soft = g_dark ? RGB(190, 193, 199) : RGB(80, 83, 89);
+    RECT all{0, 0, w, h};
+    SetDCBrushColor(mem, PanelColor());
+    FillRect(mem, &all, HBRUSH(GetStockObject(DC_BRUSH)));
+    if (current || hot) {
+        COLORREF c = current ? (g_dark ? RGB(68, 70, 76) : RGB(222, 225, 231)) : g_dark ? RGB(52, 54, 58) : RGB(236, 238, 242);
+        FillRound(bits, w, h, {Px(6), Px(1), w - Px(3), h - Px(1)}, Px(6), c);
+    }
+    SetBkMode(mem, TRANSPARENT);
+    int x = text.left - row.left + Px(4);
+    if (i + 1 < g_outline.size() && g_outline[i + 1].level > g_outline[i].level) {
+        bool open = (TreeView_GetItemState(g_tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+        RECT a{x - Px(18), 0, x - Px(2), h};
+        SelectObject(mem, arrows);
+        SetTextColor(mem, soft);
+        DrawTextW(mem, open ? L"\xE70D" : L"\xE76C", 1, &a, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    RECT t{x, 0, w - Px(10), h};
+    SelectObject(mem, current ? bold : UiFont());
+    SetTextColor(mem, current || !g_outline[i].level ? ink : soft);
+    DrawTextW(mem, g_outline[i].title.c_str(), -1, &t, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    BitBlt(n->nmcd.hdc, row.left, row.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, GetStockObject(SYSTEM_FONT));  // UiFont() may be replaced
+    return CDRF_SKIPDEFAULT;
+}
+
+// Marks the entry being read, once another page comes up.
+static void FollowOutline() {
+    int page = CurrentPage();
+    if (!g_outlineOpen || page == g_outlinePage || g_staleItems || g_treeItems.empty() || g_treeItems.size() < g_outline.size()) return;
+    g_outlinePage = page;
+    auto at = [](size_t i) { return g_outline[i].to.page; };
+    size_t best = g_outline.size();
+    for (size_t i = 0; i < g_outline.size(); i++)
+        if (at(i) >= 0 && at(i) <= page && (best == g_outline.size() || at(i) >= at(best))) best = i;
+    HTREEITEM now = TreeView_GetSelection(g_tree), item = best < g_outline.size() ? g_treeItems[best] : nullptr;
+    // Of several entries on that page, the one that was chosen stays.
+    for (size_t i = 0; now && item && i < g_treeItems.size(); i++)
+        if (g_treeItems[i] == now && at(i) == at(best)) return;
+    // In a closed branch, mark the branch.
+    for (HTREEITEM p = item; p && (p = TreeView_GetParent(g_tree, p)) != nullptr;)
+        if (!(TreeView_GetItemState(g_tree, p, TVIS_EXPANDED) & TVIS_EXPANDED)) item = p;
+    if (item != now) TreeView_SelectItem(g_tree, item);
 }
 
 static void CloseOutline() {
@@ -756,10 +850,11 @@ static void OnOutline() {
         INITCOMMONCONTROLSEX ic{sizeof ic, ICC_TREEVIEW_CLASSES};
         InitCommonControlsEx(&ic);
         g_tree = CreateWindowExW(0, WC_TREEVIEWW, L"Contents", WS_CHILD | WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS |
-                                 TVS_FULLROWSELECT | TVS_TRACKSELECT | TVS_INFOTIP, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
-        ThemeOutline();
+                                 TVS_NOHSCROLL | TVS_FULLROWSELECT | TVS_TRACKSELECT | TVS_INFOTIP, 0, 0, 0, 0, g_wnd, nullptr, g_inst, nullptr);
+        TreeView_SetExtendedStyle(g_tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     }
-    SendMessageW(g_tree, WM_SETFONT, WPARAM(UiFont()), FALSE);
+    StyleOutline();
+    g_outlinePage = -1;
     g_staleItems = g_treeItems.size();
     FillTree();
     g_outlineOpen = true;
@@ -774,6 +869,7 @@ static void ToggleOutline() {
 }
 
 static LRESULT OnTreeNotify(const NMHDR* n) {
+    if (n->code == NM_CUSTOMDRAW) return PaintOutlineItem(reinterpret_cast<const NMTVCUSTOMDRAW*>(n));
     if (g_staleItems) return 0;  // entries of a document that is closed by now
     if (n->code == TVN_GETINFOTIPW) {  // an entry can also open a web page; say so before the click
         auto* t = reinterpret_cast<NMTVGETINFOTIPW*>(const_cast<NMHDR*>(n));
@@ -809,7 +905,7 @@ static void SetDark(bool on) {
     g_dark = on;
     SetSetting(L"Dark", on);
     ApplyTheme(g_wnd, on);
-    ThemeOutline();
+    StyleOutline();
     UpdateWants();
     InvalidateRect(g_wnd, nullptr, FALSE);
 }
@@ -1067,14 +1163,18 @@ static void Paint() {
     if (g_searchOpen) PaintSearchBar(dc);
     BitBlt(wdc, g_ox, 0, g_cw, g_ch, dc, 0, 0, SRCCOPY);
     if (g_ox) {
-        RECT s{g_ox - SplitterW(), 0, g_ox, g_ch};
-        FillRect(wdc, &s, g_dark ? darkBg : GetSysColorBrush(COLOR_3DFACE));
+        RECT s{0, 0, g_ox, g_ch}, line{g_ox - 1, 0, g_ox, g_ch};
+        SetDCBrushColor(wdc, PanelColor());
+        FillRect(wdc, &s, HBRUSH(GetStockObject(DC_BRUSH)));
+        SetDCBrushColor(wdc, g_dark ? RGB(67, 69, 75) : RGB(213, 216, 221));
+        FillRect(wdc, &line, HBRUSH(GetStockObject(DC_BRUSH)));
     }
     EndPaint(g_wnd, &ps);
     if (sharp && !g_bench.empty()) {
         GdiFlush();
         FinishBench();
     }
+    FollowOutline();
     if (!g_barWaits) UpdateBar();
     else if (sharp) SetTimer(g_wnd, TIMER_BAR, 0, nullptr);
 }
@@ -1577,7 +1677,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             Anchor a = MakeAnchor(g_cw / 2, 0);
             if (g_ox) g_ox = MulDiv(g_ox, LOWORD(wp), g_dpi);
             g_dpi = LOWORD(wp);
-            if (g_tree) SendMessageW(g_tree, WM_SETFONT, WPARAM(UiFont()), TRUE);
+            StyleOutline();
             auto* r = reinterpret_cast<RECT*>(lp);
             Layout(a);
             SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);

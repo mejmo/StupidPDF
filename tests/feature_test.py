@@ -82,7 +82,9 @@ def t_contents():
         n = u.SendMessageW(t, 0x1105, 0, 0); assert n == 12, n
         for _ in range(2): u.PostMessageW(t, 0x100, 0x28, 0)  # Down
         time.sleep(.5); image(a, 'contents'); p = page(a); assert p in (4, 7), p
-        a.cmd(CMD['outline']); time.sleep(.2); assert not u.IsWindowVisible(W.HWND(t)); return f'12 entries, went to page {p}'
+        marked = lambda: u.SendMessageW(t, 0x110A, 9, 0); was = marked()  # the entry of the page being read is marked
+        a.cmd(CMD['home']); wait(lambda: marked() != was); first = marked(); a.cmd(CMD['end']); wait(lambda: marked() not in (first, was)); assert page(a) == 12
+        a.cmd(CMD['outline']); time.sleep(.2); assert not u.IsWindowVisible(W.HWND(t)); return f'12 entries, went to page {p}, marks what is being read'
     finally: a.kill()
 
 def t_resume():
