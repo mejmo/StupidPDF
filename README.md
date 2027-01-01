@@ -98,7 +98,7 @@ Run `build.ps1`. It needs the Visual Studio 2022 C++ tools, CMake and Inno Setup
 `StupidPDF.exe --bench out.txt file.pdf` appends the milliseconds from process start to the first fully drawn page, then
 quits, and `tests/compare.py` does that alternately for two builds, to see what a change costs.
 
-`python tests/feature_test.py` drives the app through its features. `python tests/print_test.py` prints through the real dialog to "Microsoft Print to PDF" and checks the results
+`build/unittest/Release/unit_test.exe` checks the code that handles untrusted data. `python tests/feature_test.py` drives the app through its features. `python tests/print_test.py` prints through the real dialog to "Microsoft Print to PDF" and checks the results
 (needs `pip install pymupdf pillow`).
 
 ## Release
@@ -116,11 +116,13 @@ Actions builds, tests and signs it, and attaches the installer to the Release.
   everything else: even the menu bar is only added once the page is on screen.
 - `src/settings.cpp`, `src/theme.cpp`: what is remembered between runs (in `HKCU\Software\StupidPDF`), and dark mode.
 - `src/engine.cpp`: one worker thread that owns PDFium, rendering what is visible first.
+- `src/links.cpp`: cleans addresses found in PDFs before they are shown or opened.
 - `src/print.cpp`: Windows' Print dialog extended with layout options; sheets are laid out here, so they
   work with any printer.
 - `src/ocr.cpp`: text recognition built into Windows, offline.
 - `third_party/pdfium`: [PDFium](https://github.com/bblanchon/pdfium-binaries) chromium/8244, without
-  JavaScript. PDFs are untrusted input, so replace this folder with a newer release now and then.
+  JavaScript. PDFs are untrusted input, so a weekly workflow opens an issue when there is a newer release, and
+  `update-pdfium.ps1` replaces this folder after checking the package's SHA-256 and signature.
 
 ## License
 

@@ -1,0 +1,41 @@
+name: PDFium version
+
+# Once a week: opens an issue when there is a newer PDFium than the one in third_party/pdfium.
+# It only tells; update-pdfium.ps1 does the replacing, so nothing but a person ever changes the DLL in this repository.
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compare with the newest release
+        shell: pwsh
+        run: |
+          $found = @(./update-pdfium.ps1 -Check)
+          $found
+          if ($found.Count -eq 1) { return }
+          $title = "Update PDFium: $($found[0])"
+          $body = @(
+              'PDFium reads untrusted files, so security fixes in it matter. The package matches the SHA-256 listed by GitHub and is signed by the build of pdfium-binaries.'
+              '', '```', $found, '```', ''
+              'Run `./update-pdfium.ps1`, then `./build.ps1 -NoInstaller` and the tests, and commit.'
+          ) | ForEach-Object { $_ }
+          $open = gh issue list --state open --author 'app/github-actions' --search 'Update PDFium in:title' --json number --jq '.[0].number'
+          if ($LASTEXITCODE) { throw 'Could not list issues' }
+          if ($open) { $body | gh issue edit $open --title $title --body-file - }
+          else { $body | gh issue create --title $title --body-file - }
+          if ($LASTEXITCODE) { throw 'Could not write the issue' }
