@@ -42,7 +42,8 @@ class App:
     def __init__(s, f, w=1000, h=1200):
         si = subprocess.STARTUPINFO(); si.dwFlags = 1; si.wShowWindow = 4  # show without stealing focus
         s.p = subprocess.Popen([EXE] + ([f] if f else []), startupinfo=si)
-        s.h = wait(s.find); u.SetWindowPos(s.h, None, 40, 20, w, h, 0x14)
+        s.h = wait(s.find)
+        if w: u.SetWindowPos(s.h, None, 40, 20, w, h, 0x14)
     def find(s):
         out = []
         @C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
